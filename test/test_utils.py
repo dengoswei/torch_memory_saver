@@ -516,3 +516,114 @@ def test_sanity_checks_rejects_pytorch_alloc_conf_without_setter(monkeypatch):
     monkeypatch.setenv("PYTORCH_ALLOC_CONF", "expandable_segments:True")
     with pytest.raises(RuntimeError, match="expandable_segments"):
         entrypoint_mod._sanity_checks()
+
+
+def test_hook_mode_and_cpu_backup_backend_validation(monkeypatch):
+    tms = TorchMemorySaver()
+    with pytest.raises(ValueError, match="hook_mode"):
+        tms.hook_mode = "invalid"
+
+    with monkeypatch.context() as m:
+        m.setattr(entrypoint_mod, "is_xpu", lambda: False)
+        tms.hook_mode = "torch"
+        tms.hook_mode = "torch"
+        with pytest.raises(RuntimeError, match="already set"):
+            tms.hook_mode = "preload"
+
+    with monkeypatch.context() as m:
+        m.setattr(entrypoint_mod, "is_xpu", lambda: True)
+        with pytest.raises(NotImplementedError, match="XPU"):
+            TorchMemorySaver().hook_mode = "preload"
+
+    with pytest.raises(ValueError, match="cpu_backup_backend"):
+        with tms.region(enable_cpu_backup=True, cpu_backup_backend="invalid"):
+            pass
+
+    tms._ensure_initialized()
+    with pytest.raises(RuntimeError, match="after initialization"):
+        tms.hook_mode = "torch"
+
+
+def _make_fake_impl(events, cur_dev):
+    def _use_pool(pool):
+        d = cur_dev[0]
+        return SimpleNamespace(
+            __enter__=lambda: events.append(("enter", pool, d)),
+            __exit__=lambda exc_type, exc, tb: events.append(("exit", pool, exc_type is not None)),
+        )
+
+    class _DevCtx:
+        def __init__(self, d):
+            self.d = d
+
+        def __enter__(self):
+            self.prev = cur_dev[0]
+            cur_dev[0] = self.d
+
+        def __exit__(self, *args):
+            cur_dev[0] = self.prev
+
+    impl = SimpleNamespace(
+        _is_xpu=False,
+        _is_musa=False,
+        _current_device=lambda: cur_dev[0],
+        _binary_wrapper=SimpleNamespace(
+            cdll=SimpleNamespace(
+                tms_get_interesting_region=lambda: True,
+                tms_set_interesting_region=lambda flag: events.append(("interesting", flag)),
+            )
+        ),
+        _device_module=SimpleNamespace(use_mem_pool=_use_pool, device=_DevCtx, MemPool=lambda: f"disable@{cur_dev[0]}"),
+    )
+    impl._use_thread_mem_pool = lambda d, p: entrypoint_mod._TorchMemorySaverImpl._use_thread_mem_pool(impl, d, p)
+    return impl
+
+
+def test_use_thread_mem_pool_suspends_and_restores_outer_pool():
+    events, cur_dev = [], [0]
+    impl = _make_fake_impl(events, cur_dev)
+
+    with impl._use_thread_mem_pool(0, "outer"):
+        with impl._use_thread_mem_pool(0, "inner"):
+            pass
+        with pytest.raises(RuntimeError, match="boom"):
+            with impl._use_thread_mem_pool(1, "dev1"):
+                raise RuntimeError("boom")
+
+    assert events == [
+        ("enter", "outer", 0),
+        ("exit", "outer", False),
+        ("enter", "inner", 0),
+        ("exit", "inner", False),
+        ("enter", "outer", 0),
+        ("exit", "outer", False),
+        ("enter", "dev1", 1),
+        ("exit", "dev1", True),
+        ("enter", "outer", 0),
+        ("exit", "outer", False),
+    ]
+    assert cur_dev[0] == 0
+    assert "active_pool_stack" not in entrypoint_mod._THREAD_STATE.__dict__
+
+
+def test_disable_suspends_pools_across_devices():
+    events, cur_dev = [], [0]
+    impl = _make_fake_impl(events, cur_dev)
+
+    with impl._use_thread_mem_pool(0, "outer0"):
+        cur_dev[0] = 1
+        with entrypoint_mod._TorchMemorySaverImpl.disable(impl):
+            pass
+        assert cur_dev[0] == 1
+
+    assert events == [
+        ("enter", "outer0", 0),
+        ("interesting", False),
+        ("exit", "outer0", False),
+        ("enter", "disable@1", 1),
+        ("exit", "disable@1", False),
+        ("enter", "outer0", 0),
+        ("interesting", True),
+        ("exit", "outer0", False),
+    ]
+    assert "active_pool_stack" not in entrypoint_mod._THREAD_STATE.__dict__

@@ -5,9 +5,10 @@ import numpy as np
 import logging
 import os
 import re
+import sys
 import threading
 from collections import defaultdict
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from typing import Literal, Optional
 import torch
 
@@ -106,7 +107,19 @@ class TorchMemorySaver:
 
     @hook_mode.setter
     def hook_mode(self, hook_mode: HookMode):
-        assert self._impl_ctor_kwargs is not None, "Cannot configure after initialization"
+        if self._impl is not None:
+            raise RuntimeError("Cannot change hook_mode after initialization")
+        if hook_mode not in ("preload", "torch"):
+            raise ValueError(f"hook_mode must be 'preload' or 'torch', got {hook_mode!r}")
+        if is_xpu() and hook_mode != "torch":
+            raise NotImplementedError(
+                "XPU only supports hook_mode='torch' (in-process pluggable allocator)."
+            )
+        prev = self._impl_ctor_kwargs.get("hook_mode")
+        if prev is not None and prev != hook_mode:
+            raise RuntimeError(
+                f"hook_mode already set to {prev!r}; cannot change to {hook_mode!r}"
+            )
         self._impl_ctor_kwargs["hook_mode"] = hook_mode
 
     @property
@@ -153,6 +166,10 @@ class TorchMemorySaver:
     ) -> None:
         if cpu_backup_backend is None:
             return
+        if not isinstance(cpu_backup_backend, str) or cpu_backup_backend not in ("pinned", "mmap"):
+            raise ValueError(
+                f"cpu_backup_backend must be 'pinned', 'mmap', or None, got {cpu_backup_backend!r}"
+            )
         if not enable_cpu_backup:
             raise ValueError("cpu_backup_backend requires enable_cpu_backup=True")
         if is_xpu():
@@ -167,6 +184,9 @@ class TorchMemorySaver:
             return
         self._impl = _TorchMemorySaverImpl(**self._impl_ctor_kwargs)
         del self._impl_ctor_kwargs
+
+
+_THREAD_STATE = threading.local()
 
 
 class _TorchMemorySaverImpl:
@@ -195,8 +215,6 @@ class _TorchMemorySaverImpl:
             lambda: self._device_module.MemPool(allocator=self._hook_util.get_allocator())
         )
         if self._is_musa:
-            import threading
-
             # MusaMemPool.use() temporarily replaces the process-global
             # empty_cache, so overlapping disable() scopes are unsupported.
             self._musa_disable_lock = threading.Lock()
@@ -254,7 +272,7 @@ class _TorchMemorySaverImpl:
         )
         mem_pool = self._mem_pools[key]
         with _suspend_cuda_expandable_segments():
-            with self._device_module.use_mem_pool(mem_pool):
+            with self._use_thread_mem_pool(device, mem_pool):
                 with self._with_region_config(
                     tag=tag,
                     enable_cpu_backup=enable_cpu_backup,
@@ -262,6 +280,42 @@ class _TorchMemorySaverImpl:
                     cpu_backup_backend=cpu_backup_backend,
                 ):
                     yield
+
+    @contextmanager
+    def _use_thread_mem_pool(self, device: int, pool):
+        # PyTorch routes allocations to the first matching captures_underway_ entry on the thread,
+        # so suspend any active outer TMS scope on this thread while keeping its MemPool alive.
+        def _enter(p):
+            dev_ctx = getattr(self._device_module, "device", None)
+            with (dev_ctx(device) if callable(dev_ctx) and self._current_device() != device else nullcontext()):
+                ctx = self._device_module.use_mem_pool(p)
+                ctx.__enter__()
+                return ctx
+
+        stack = _THREAD_STATE.__dict__.setdefault("active_pool_stack", [])
+        outer = stack[-1] if stack else None
+        if outer is not None:
+            outer[1].__exit__(None, None, None)
+            outer[1] = None
+        try:
+            # Drop local refs before the outer finally re-enters `outer`: PyTorch's
+            # MemPool::~MemPool() asserts captures_underway.empty().
+            entry = [pool, _enter(pool), _enter]
+            pool = None
+            stack.append(entry)
+            try:
+                yield
+            finally:
+                popped = stack.pop()
+                try:
+                    popped[1].__exit__(*sys.exc_info())
+                finally:
+                    popped.clear()
+        finally:
+            if outer is not None:
+                outer[1] = outer[2](outer[0])
+            elif not stack:
+                _THREAD_STATE.__dict__.pop("active_pool_stack", None)
 
     def _current_device(self) -> int:
         return self._device_module.current_device()
@@ -359,10 +413,11 @@ class _TorchMemorySaverImpl:
         try:
             # We can either reuse the pool or delete it immediately, and we implement the latter currently since Slime uses it.
             # About why we need a pool: https://github.com/fzyzcjy/torch_memory_saver/pull/20#issuecomment-3047099047
-            pool = self._device_module.MemPool()
-            with self._device_module.use_mem_pool(pool):
+            with self._use_thread_mem_pool(
+                self._current_device(),
+                self._device_module.MemPool(),
+            ):
                 yield
-            del pool
         finally:
             self._binary_wrapper.cdll.tms_set_interesting_region(True)
 

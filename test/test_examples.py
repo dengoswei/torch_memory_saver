@@ -262,6 +262,12 @@ def test_nested_region():
         _test_core(nested_region.run, hook_mode="preload")
 
 
+@_skip_on_xpu
+@pytest.mark.parametrize("hook_mode", _HOOK_MODES)
+def test_nested_region_mempool_isolation(hook_mode):
+    _test_core(nested_region.run_mempool_isolation, hook_mode=hook_mode)
+
+
 if _IS_CUDA:
     _EXPANDABLE_ALLOC_CONF = "max_split_size_mb:64,garbage_collection_threshold:0.7,roundup_power2_divisions:[2:4,4:8],expandable_segments:True"
 
@@ -293,7 +299,11 @@ def _run_in_subprocess(fn, fn_kwargs):
     proc = ctx.Process(target=_subprocess_fn_wrapper, args=(fn, fn_kwargs, output_queue))
     proc.start()
     proc.join()
-    success = output_queue.get() if fn_kwargs.get("hook_mode", "torch") == "torch" else proc.exitcode == 0
+    success = (
+        (proc.exitcode == 0 and output_queue.get())
+        if fn_kwargs.get("hook_mode", "torch") == "torch"
+        else proc.exitcode == 0
+    )
     assert success
 
 

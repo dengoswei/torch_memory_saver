@@ -17,7 +17,7 @@ import sys
 
 import torch
 from torch_memory_saver import torch_memory_saver
-from torch_memory_saver.testing_utils import get_and_print_gpu_memory, get_device
+from torch_memory_saver.testing_utils import empty_cache, get_and_print_gpu_memory, get_device, is_musa
 
 
 def run(hook_mode: str):
@@ -112,6 +112,50 @@ def run(hook_mode: str):
     print("✓ Post-region allocations correctly use default tag with cpu_backup=True")
 
     print("\n🎉 All nested region tests passed!")
+
+
+def run_mempool_isolation(hook_mode: str):
+    torch_memory_saver.hook_mode = hook_mode
+    device = get_device()
+    SIZE = 10_000_000  # ~40MB float32 (> VMM granule for observable pause drop)
+    disabled_t = None
+
+    with torch_memory_saver.region(tag="outer", enable_cpu_backup=True):
+        outer_before = torch.full((SIZE,), 11.0, dtype=torch.float32, device=device)
+        with torch_memory_saver.region(tag="inner", enable_cpu_backup=False):
+            inner_t = torch.full((SIZE,), 22.0, dtype=torch.float32, device=device)
+        if not is_musa():
+            with torch_memory_saver.disable():
+                disabled_t = torch.full((SIZE,), 33.0, dtype=torch.float32, device=device)
+        outer_after = torch.full((SIZE,), 44.0, dtype=torch.float32, device=device)
+
+    mem_before_inner_pause = get_and_print_gpu_memory("Before inner pause")
+    torch_memory_saver.pause("inner")
+    mem_after_inner_pause = get_and_print_gpu_memory("After inner pause")
+    assert mem_after_inner_pause < mem_before_inner_pause - SIZE * 4 * 0.5, (
+        f"Expected inner pause drop, before={mem_before_inner_pause}, after={mem_after_inner_pause}"
+    )
+    assert outer_before[0].item() == 11.0
+    assert outer_after[0].item() == 44.0
+    if disabled_t is not None:
+        assert disabled_t[0].item() == 33.0
+
+    torch_memory_saver.resume("inner")
+    inner_t.fill_(22.0)
+    assert inner_t[0].item() == 22.0
+
+    torch_memory_saver.pause("outer")
+    if disabled_t is not None:
+        assert torch.all(disabled_t == 33.0).item()
+    assert inner_t[0].item() == 22.0
+    torch_memory_saver.resume("outer")
+    assert torch.all(outer_before == 11.0).item()
+    assert torch.all(outer_after == 44.0).item()
+    if disabled_t is not None:
+        assert torch.all(disabled_t == 33.0).item()
+
+    del outer_before, outer_after, inner_t, disabled_t
+    empty_cache()
 
 
 if __name__ == "__main__":
