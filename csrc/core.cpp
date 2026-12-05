@@ -8,6 +8,78 @@
 
 #include <algorithm>
 #include <set>
+#include <utility>
+
+#if !TMS_ROCM_LEGACY_CHUNKED && !defined(USE_XPU)
+namespace {
+#if defined(USE_CUDA)
+CUcontext current_device_context(CUdevice device) {
+    CUcontext ctx = nullptr;
+    CURESULT_CHECK(cuCtxGetCurrent(&ctx));
+    if (ctx == nullptr) {
+        return nullptr;
+    }
+    CUdevice ctx_dev = 0;
+    CURESULT_CHECK(cuCtxGetDevice(&ctx_dev));
+    return ctx_dev == device ? ctx : nullptr;
+}
+#endif
+
+class ScopedCudaDevice {
+public:
+    explicit ScopedCudaDevice(const AllocationMetadata& metadata) {
+        const int target = static_cast<int>(metadata.device);
+#if defined(USE_CUDA)
+        CURESULT_CHECK(cuCtxGetCurrent(&saved_ctx_));
+        if (metadata.alloc_ctx != nullptr) {
+            if (saved_ctx_ == metadata.alloc_ctx) {
+                return;
+            }
+            const CUresult res = cuCtxSetCurrent(metadata.alloc_ctx);
+            if (res == CUDA_SUCCESS) {
+                CUdevice ctx_dev = 0;
+                if (cuCtxGetDevice(&ctx_dev) == CUDA_SUCCESS && static_cast<int>(ctx_dev) == target) {
+                    return;
+                }
+            } else if (res != CUDA_ERROR_INVALID_CONTEXT) {
+                CURESULT_CHECK(res);
+            }
+        }
+        CUDA_ERROR_CHECK(cudaSetDevice(target));
+#else
+        CUDA_ERROR_CHECK(cudaGetDevice(&original_));
+        if (original_ != target) {
+            CUDA_ERROR_CHECK(cudaSetDevice(target));
+            switched_ = true;
+        }
+#endif
+    }
+    ~ScopedCudaDevice() {
+#if defined(USE_CUDA)
+        CUcontext cur_ctx = nullptr;
+        CURESULT_CHECK(cuCtxGetCurrent(&cur_ctx));
+        if (cur_ctx != saved_ctx_) {
+            CURESULT_CHECK(cuCtxSetCurrent(saved_ctx_));
+        }
+#else
+        if (switched_ && original_ >= 0) {
+            CUDA_ERROR_CHECK(cudaSetDevice(original_));
+        }
+#endif
+    }
+    ScopedCudaDevice(const ScopedCudaDevice&) = delete;
+    ScopedCudaDevice& operator=(const ScopedCudaDevice&) = delete;
+
+private:
+#if defined(USE_CUDA)
+    CUcontext saved_ctx_ = nullptr;
+#else
+    int original_ = -1;
+    bool switched_ = false;
+#endif
+};
+}  // namespace
+#endif
 
 TorchMemorySaver::TorchMemorySaver()
     : disk_backend_(compute_disk_backup_dir_from_env(), compute_disk_chunk_bytes_from_env()) {
@@ -77,6 +149,9 @@ cudaError_t TorchMemorySaver::malloc(
     CURESULT_CHECK(cuMemMap((CUdeviceptr) * ptr, allocation_size, 0, allocHandle, 0));
     CUDAUtils::cu_mem_set_access(*ptr, allocation_size, device);
 
+#if defined(USE_CUDA)
+    CUcontext alloc_ctx = current_device_context(device);
+#endif
     {
         const std::lock_guard<std::mutex> lock(allocator_metadata_mutex_);
         allocation_metadata_.emplace(
@@ -84,7 +159,11 @@ cudaError_t TorchMemorySaver::malloc(
             AllocationMetadata{
                 raw_size, device, tag, AllocationState::ACTIVE,
                 enable_cpu_backup, CpuBackupSlot{cpu_backup_kind, nullptr, 0},
-                enable_disk_backup, DiskBackupSlot{}, allocation_size, allocHandle}
+                enable_disk_backup, DiskBackupSlot{}, allocation_size, allocHandle
+#if defined(USE_CUDA)
+                , alloc_ctx
+#endif
+            }
         );
     }
 
@@ -119,7 +198,10 @@ cudaError_t TorchMemorySaver::free(void *ptr) {
         allocation_metadata_.erase(ptr);
     }
 
-    CUDA_ERROR_CHECK(cudaDeviceSynchronize());
+    {
+        ScopedCudaDevice dev_guard(metadata);
+        CUDA_ERROR_CHECK(cudaDeviceSynchronize());
+    }
 
     if (AllocationState::ACTIVE == metadata.state) {
         CURESULT_CHECK(cuMemUnmap((CUdeviceptr) ptr, metadata.allocation_size));
@@ -190,6 +272,19 @@ cudaError_t TorchMemorySaver::pause(const std::string& tag) {
 
 #else
     const std::lock_guard <std::mutex> lock(allocator_metadata_mutex_);
+#if defined(USE_CUDA)
+    std::set<std::pair<int, CUcontext>> synced_contexts;
+    for (const auto& kv : allocation_metadata_) {
+        const AllocationMetadata& metadata = kv.second;
+        if ((!tag.empty() && metadata.tag != tag) || metadata.state != AllocationState::ACTIVE) {
+            continue;
+        }
+        if (synced_contexts.emplace(static_cast<int>(metadata.device), metadata.alloc_ctx).second) {
+            ScopedCudaDevice dev_guard(metadata);
+            CUDA_ERROR_CHECK(cudaDeviceSynchronize());
+        }
+    }
+#endif
 
     for (auto it = allocation_metadata_.begin(); it != allocation_metadata_.end(); ++it) {
         void *ptr = it->first;
@@ -208,8 +303,10 @@ cudaError_t TorchMemorySaver::pause(const std::string& tag) {
         }
 
         if (metadata.enable_cpu_backup) {
+            ScopedCudaDevice dev_guard(metadata);
             cpu_backuper::offload(ptr, metadata.raw_size, metadata.cpu_backup);
         } else if (metadata.enable_disk_backup) {
+            ScopedCudaDevice dev_guard(metadata);
             disk_backend_.offload(ptr, metadata.raw_size, metadata.disk);
         }
 
@@ -279,12 +376,16 @@ cudaError_t TorchMemorySaver::resume(const std::string& tag) {
 #endif
 
         if (metadata.enable_cpu_backup) {
-            cpu_backuper::onload(
-                ptr, metadata.raw_size, metadata.device, metadata.cpu_backup);
+            {
+                ScopedCudaDevice dev_guard(metadata);
+                cpu_backuper::onload(
+                    ptr, metadata.raw_size, metadata.device, metadata.cpu_backup);
+            }
             if (!retain_cpu_backup) {
                 cpu_backuper::release(metadata.cpu_backup);
             }
         } else if (metadata.enable_disk_backup) {
+            ScopedCudaDevice dev_guard(metadata);
             disk_backend_.onload(ptr, metadata.raw_size, metadata.disk);
         }
 

@@ -121,11 +121,14 @@ There are two hook modes:
 * **preload**: Use `LD_PRELOAD` to hook CUDA's malloc and free API to change allocation behavior.
 * **torch**: Use torch's custom allocator API to change allocation behavior.
 
-The mode can be chosen by:
+Choose `hook_mode` before first use (`preload` requires `LD_PRELOAD` or `configure_subprocess()` and is needed for pauseable `cuda_graph()`, whereas `torch` attaches `CUDAPluggableAllocator` at runtime):
 
 ```python
 torch_memory_saver.hook_mode = "torch"
 ```
+
+- `preload` and `torch` load separate native binaries with independent C++ state; use distinct `TorchMemorySaver()` instances when mixing both modes in one process.
+- Multiple `TorchMemorySaver()` instances configured with the same `hook_mode` share one process-wide C++ singleton and global `tag` namespace (`pause(tag)` / `pause()` acts across that `hook_mode` singleton), so independent components sharing a `hook_mode` should use distinct `tag` names and avoid parameterless `pause()`.
 
 ### Example of RL with CUDA Graph
 
@@ -183,7 +186,7 @@ MUSA differs from CUDA in two observable ways: `resume()` zeroes a region
 without CPU backup instead of leaving it undefined, and `empty_cache()` is a
 no-op inside `disable()` because `torch_musa` aborts while a pool is active.
 `disable()` must be called outside a `region()`; nested and overlapping scopes
-are rejected, matching CUDA (which aborts in `~MemPool` there).
+are rejected on MUSA (CUDA suspends outer pools instead).
 
 torch_musa before 2.9.1.post2-rc2 has no `MemPool` destructor, so `disable()`
 releases its pool through `torch_memory_saver/musa_pool.py`; the wrapper can be

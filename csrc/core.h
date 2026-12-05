@@ -48,10 +48,13 @@ struct AllocationMetadata {
     // CUDA, ROCm 7.0+ and MUSA: Single allocation handle
     size_t allocation_size;
     CUmemGenericAllocationHandle allocHandle;
+#if defined(USE_CUDA)
+    CUcontext alloc_ctx;
+#endif
 #endif
 };
 
-class TorchMemorySaver {
+class TMS_HIDDEN TorchMemorySaver {
 public:
     static TorchMemorySaver& instance();
 
