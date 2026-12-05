@@ -11,6 +11,9 @@
 #include <fcntl.h>
 #include <unistd.h>
 #include <sys/vfs.h>
+#if TMS_DIRECT_DISK_IO
+#include <sys/mman.h>
+#endif
 
 #ifndef TMPFS_MAGIC
 #define TMPFS_MAGIC 0x01021994
@@ -47,32 +50,36 @@ void pread_all(int fd, void* buf, size_t n, off_t offset) {
     }
 }
 
-void stream_chunked(int fd, void* gpu_ptr, size_t size, void* staging, size_t chunk, bool to_disk) {
+void stream_chunked(int fd, void* gpu_ptr, size_t size, void* staging, size_t chunk, size_t alignment, bool to_disk) {
     size_t offset = 0;
     while (offset < size) {
         size_t n = std::min(chunk, size - offset);
+        // O_DIRECT transfers whole aligned blocks; the padding past n is never copied back.
+        size_t io_bytes = (n + alignment - 1) / alignment * alignment;
         if (to_disk) {
             CUDA_ERROR_CHECK(cudaMemcpy(staging, (uint8_t*) gpu_ptr + offset, n, cudaMemcpyDeviceToHost));
-            pwrite_all(fd, staging, n, (off_t) offset);
+            pwrite_all(fd, staging, io_bytes, (off_t) offset);
         } else {
-            pread_all(fd, staging, n, (off_t) offset);
+            pread_all(fd, staging, io_bytes, (off_t) offset);
             CUDA_ERROR_CHECK(cudaMemcpy((uint8_t*) gpu_ptr + offset, staging, n, cudaMemcpyHostToDevice));
         }
         offset += n;
     }
 }
 
+#if !TMS_DIRECT_DISK_IO
 // Drop this file's pages from the page cache (no effect on tmpfs).
 void drop_page_cache(int fd, size_t size) {
     fsync(fd);
     posix_fadvise(fd, 0, (off_t) size, POSIX_FADV_DONTNEED);
 }
+#endif
 
 }  // namespace
 
 std::string compute_disk_backup_dir_from_env() {
     const char* dir = std::getenv("TMS_DISK_BACKUP_DIR");
-    return (dir != nullptr) ? std::string(dir) : std::string("/tmp");
+    return (dir != nullptr && dir[0] != '\0') ? std::string(dir) : std::string("/tmp");
 }
 
 size_t compute_disk_chunk_bytes_from_env() {
@@ -86,10 +93,20 @@ DiskBackend::DiskBackend(std::string dir, size_t chunk_bytes)
     : dir_(std::move(dir)), chunk_bytes_(chunk_bytes) {}
 
 void DiskBackend::ensure_staging_buf_() {
-    if (staging_buf_ == nullptr) {
-        CUDA_ERROR_CHECK(cudaMallocHost(&staging_buf_, chunk_bytes_));
-        SIMPLE_CHECK(staging_buf_ != nullptr, "failed to allocate pinned disk staging buffer");
-    }
+    if (staging_buf_ != nullptr) return;
+#if TMS_DIRECT_DISK_IO
+    // O_DIRECT needs a page-aligned buffer. MADV_DONTFORK stops a concurrent fork() from moving
+    // these pages copy-on-write while a direct read DMAs into them.
+    io_alignment_ = std::max<size_t>(sysconf(_SC_PAGESIZE), 4096);
+    void* buf = mmap(nullptr, chunk_bytes_, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    SIMPLE_CHECK(buf != MAP_FAILED, "failed to mmap disk staging buffer: " << strerror(errno));
+    SIMPLE_CHECK(madvise(buf, chunk_bytes_, MADV_DONTFORK) == 0, "madvise(MADV_DONTFORK) failed: " << strerror(errno));
+    CUDA_ERROR_CHECK(cudaHostRegister(buf, chunk_bytes_, cudaHostRegisterPortable));
+    staging_buf_ = buf;
+#else
+    CUDA_ERROR_CHECK(cudaMallocHost(&staging_buf_, chunk_bytes_));
+    SIMPLE_CHECK(staging_buf_ != nullptr, "failed to allocate pinned disk staging buffer");
+#endif
 }
 
 void DiskBackend::warn_once_if_not_real_disk_() {
@@ -104,58 +121,52 @@ void DiskBackend::warn_once_if_not_real_disk_() {
     }
 }
 
-int DiskBackend::create_slot_file_(DiskBackupSlot& slot, size_t size) {
+int DiskBackend::create_slot_file_(size_t size) {
     warn_once_if_not_real_disk_();
     std::error_code ec;
     std::filesystem::create_directories(dir_, ec);
 
-    // mkostemp: atomic unique O_RDWR|O_CREAT|O_EXCL create, mode 0600.
-    std::string tmpl = dir_ + "/tms_XXXXXX";
+    // mkostemp: atomic unique O_RDWR|O_CREAT|O_EXCL create, mode 0600. Unlinked at once, so the
+    // file lives only as long as the fd and a crashed process leaves nothing behind.
+    std::string tmpl = dir_ + "/.tms_slot_XXXXXX";
     std::vector<char> buf(tmpl.begin(), tmpl.end());
     buf.push_back('\0');
-    int fd = mkostemp(buf.data(), O_CLOEXEC);
-    SIMPLE_CHECK(fd >= 0, (std::string("failed to create disk backup file under ") + dir_
-                           + ": " + strerror(errno)).c_str());
-    slot.path.assign(buf.data());
+    int fd = mkostemp(buf.data(), TMS_DIRECT_DISK_IO ? (O_CLOEXEC | O_DIRECT) : O_CLOEXEC);
+    SIMPLE_CHECK(fd >= 0, "failed to create disk backup file under " << dir_ << ": " << strerror(errno));
+    unlink(buf.data());
 
     int fret = posix_fallocate(fd, 0, (off_t) size);
     if (fret != 0) {
         if (fret == EOPNOTSUPP || fret == ENOTSUP || fret == EINVAL) {
-            SIMPLE_CHECK(ftruncate(fd, (off_t) size) == 0,
-                (std::string("ftruncate fallback failed on ") + slot.path + ": " + strerror(errno)).c_str());
+            SIMPLE_CHECK(ftruncate(fd, (off_t) size) == 0, "ftruncate fallback failed: " << strerror(errno));
         } else {
-            SIMPLE_CHECK(false, (std::string("posix_fallocate failed on ") + slot.path + ": " + strerror(fret)).c_str());
+            SIMPLE_CHECK(false, "posix_fallocate failed: " << strerror(fret));
         }
     }
     return fd;
 }
 
-int DiskBackend::open_slot_file_(const DiskBackupSlot& slot) {
-    int fd = open(slot.path.c_str(), O_RDWR | O_CLOEXEC);
-    SIMPLE_CHECK(fd >= 0, (std::string("failed to reopen disk backup file ") + slot.path + ": " + strerror(errno)).c_str());
-    return fd;
-}
-
 void DiskBackend::offload(void* gpu_ptr, size_t size, DiskBackupSlot& slot) {
     ensure_staging_buf_();
-    int fd = slot.path.empty() ? create_slot_file_(slot, size) : open_slot_file_(slot);
-    stream_chunked(fd, gpu_ptr, size, staging_buf_, chunk_bytes_, /*to_disk=*/true);
-    drop_page_cache(fd, size);
-    close(fd);
+    slot.fd = create_slot_file_(size);
+    stream_chunked(slot.fd, gpu_ptr, size, staging_buf_, chunk_bytes_, io_alignment_, /*to_disk=*/true);
+#if !TMS_DIRECT_DISK_IO
+    drop_page_cache(slot.fd, size);
+#endif
 }
 
 void DiskBackend::onload(void* gpu_ptr, size_t size, DiskBackupSlot& slot) {
     ensure_staging_buf_();
-    SIMPLE_CHECK(!slot.path.empty(), "disk backup missing on resume (was it ever paused?)");
-    int fd = open_slot_file_(slot);
-    stream_chunked(fd, gpu_ptr, size, staging_buf_, chunk_bytes_, /*to_disk=*/false);
-    drop_page_cache(fd, size);
-    close(fd);
+    SIMPLE_CHECK(slot.fd >= 0, "disk backup missing on resume (was it ever paused?)");
+    stream_chunked(slot.fd, gpu_ptr, size, staging_buf_, chunk_bytes_, io_alignment_, /*to_disk=*/false);
+#if !TMS_DIRECT_DISK_IO
+    drop_page_cache(slot.fd, size);
+#endif
 }
 
 void DiskBackend::release(DiskBackupSlot& slot) {
-    if (!slot.path.empty()) {
-        unlink(slot.path.c_str());
-        slot.path.clear();
+    if (slot.fd >= 0) {
+        close(slot.fd);
+        slot.fd = -1;
     }
 }

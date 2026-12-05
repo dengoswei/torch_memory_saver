@@ -3,6 +3,13 @@
 #include <cstdint>
 #include <string>
 
+// Linux CUDA spills through O_DIRECT (no page cache); ROCm, MUSA and MLU keep buffered pread/pwrite.
+#if defined(USE_CUDA)
+#define TMS_DIRECT_DISK_IO 1
+#else
+#define TMS_DIRECT_DISK_IO 0
+#endif
+
 #ifndef TMS_HIDDEN
 #if defined(__GNUC__) || defined(__clang__)
 #define TMS_HIDDEN __attribute__((visibility("hidden")))
@@ -11,8 +18,9 @@
 #endif
 #endif
 
+// An anonymous (unlinked) file, so a crashed process leaves nothing behind.
 struct DiskBackupSlot {
-    std::string path;
+    int fd = -1;
 };
 
 // Spills paused GPU allocations to per-allocation files, streaming through one
@@ -21,7 +29,7 @@ class TMS_HIDDEN DiskBackend {
 public:
     DiskBackend(std::string dir, size_t chunk_bytes);
 
-    void set_dir(const std::string& dir) { dir_ = dir; }
+    void set_dir(const std::string& dir) { dir_ = dir; checked_fs_ = false; }
 
     void offload(void* gpu_ptr, size_t size, DiskBackupSlot& slot);
     void onload(void* gpu_ptr, size_t size, DiskBackupSlot& slot);
@@ -30,13 +38,13 @@ public:
 private:
     void ensure_staging_buf_();
     void warn_once_if_not_real_disk_();
-    int create_slot_file_(DiskBackupSlot& slot, size_t size);
-    int open_slot_file_(const DiskBackupSlot& slot);
+    int create_slot_file_(size_t size);
 
     std::string dir_;
     size_t chunk_bytes_;
     void* staging_buf_ = nullptr;
     bool checked_fs_ = false;
+    size_t io_alignment_ = 1;
 };
 
 TMS_HIDDEN std::string compute_disk_backup_dir_from_env();
