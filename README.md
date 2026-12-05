@@ -82,7 +82,7 @@ torch_memory_saver.resume()
 assert tensor1[0] == 42, "content is kept unchanged"
 ```
 
-The default host shadow is pinned (`cpu_backup_backend="pinned"`). If process RSS remains resident after a non-retaining resume with the pinned backend, CUDA/MUSA users can select `cpu_backup_backend="mmap"` (or `TMS_INIT_CPU_BACKUP_BACKEND=mmap`) so releasing the host shadow uses `munmap` instead of `cudaFreeHost`. Both backends release the host shadow on resume unless retention is enabled.
+The default host shadow is pinned (`cpu_backup_backend="pinned"`). If process RSS remains resident after a non-retaining resume with the pinned backend, CUDA/MUSA users can select `cpu_backup_backend="mmap"` (or `TMS_INIT_CPU_BACKUP_BACKEND=mmap`) so releasing the host shadow uses `munmap` instead of `cudaFreeHost`. With the default `every_pause` policy, both backends release the host shadow on resume unless retention is enabled.
 
 ```python
 with torch_memory_saver.region(enable_cpu_backup=True, cpu_backup_backend="mmap"):
@@ -103,10 +103,10 @@ torch_memory_saver.retain_cpu_backup = True
 Set `TMS_RETAIN_CPU_BACKUP=1` before process startup to enable the same policy,
 including for preload mode. Retention needs CUDA, MUSA, MLU or ROCm 7+ and can consume host RAM
 equal to the backed-up allocations. While enabled, `get_cpu_backup` continues
-to expose the retained backup after resume. Without retention on CUDA, MUSA, MLU or ROCm 7+,
+to expose the retained backup after resume. With `every_pause` and retention disabled on CUDA, MUSA, MLU or ROCm 7+,
 `get_cpu_backup` is only valid while allocations are paused.
 
-The retention policy is consulted on resume. Setting it to `False` does not eagerly free
+For `every_pause`, the retention policy is consulted on resume. Setting it to `False` does not eagerly free
 backups for active allocations; they are released by a later non-retaining
 resume, when the allocation is freed, or when the process exits.
 
@@ -123,7 +123,22 @@ with torch_memory_saver.region(tag="spill", enable_disk_backup=True):
 
 Linux CUDA requires a filesystem that supports `O_DIRECT` and fails fast rather than falling back to buffered I/O. Without `O_DIRECT`, buffered disk writes go through the kernel page cache, giving neither better performance nor reliable host-memory savings over `enable_cpu_backup=True`. If spill fails on the default `/tmp` or another unsupported mount, point `TMS_DISK_BACKUP_DIR` or `set_disk_backup_dir()` at a local `O_DIRECT`-capable disk; if none is available, disable disk backup and use `enable_cpu_backup=True` instead. ROCm 7.0+, MUSA and MLU use buffered I/O. XPU and ROCm < 7.0 do not support disk backup.
 
-Choose a real disk to limit RAM usage. Files on `tmpfs` still consume RAM. On every supported backend, each paused allocation holds one file descriptor until resume or free (avoid `fork()` without `exec()` while paused, or child processes will keep unlinked backup files alive).
+Choose a real disk to limit RAM usage. Files on `tmpfs` still consume RAM. By default, each paused allocation holds one file descriptor until resume or free (avoid `fork()` without `exec()` while paused, or child processes will keep unlinked backup files alive).
+
+### Backup Policy
+
+CPU and disk backups default to `backup_policy="every_pause"`. For frozen weights, use `first_pause` to save one snapshot and restore it on every resume. Later changes to the weights are discarded.
+
+```python
+with torch_memory_saver.region(tag="frozen", enable_cpu_backup=True, backup_policy="first_pause"):
+    weights = torch.ones((1024, 1024), device="cuda")
+```
+
+The first snapshot stays live until the allocation is freed. CPU backups remain accessible through `get_cpu_backup()` after resume even when `retain_cpu_backup=False`. Disk backups keep their file descriptor open.
+
+Each `first_pause` region needs its own fresh pool. On the same thread, it cannot contain or be entered inside another `region()`, `disable()`, or `cuda_graph()`, even across saver instances.
+
+Group frozen weights into a few regions and close each region before calling `pause()` or pausing its tag. Other tags can still be paused. This policy requires PyTorch 2.8 or newer on CUDA or ROCm 7+.
 
 ### CUDA Expandable Segments
 

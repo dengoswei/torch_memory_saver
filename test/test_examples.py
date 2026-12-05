@@ -46,6 +46,11 @@ _skip_on_lupine = pytest.mark.skipif(
 )
 _xpu_only = pytest.mark.skipif(not _IS_XPU, reason="XPU-specific path")
 _rocm_only = pytest.mark.skipif(torch.version.hip is None, reason="ROCm-specific path")
+_first_pause_supported = pytest.mark.skipif(
+    not (_IS_CUDA or (torch.version.hip and int(torch.version.hip.split(".")[0]) >= 7)),
+    reason="backup_policy='first_pause' requires CUDA or ROCm >= 7.0",
+)
+_first_pause_hook_modes = _HOOK_MODES if TorchVersion(torch.__version__) >= (2, 8, 0) else ["preload"]
 _device_module = get_device_module()
 _multi_device_only = pytest.mark.skipif(
     _device_module.device_count() < 2,
@@ -126,6 +131,19 @@ def test_cpu_backup_preload_backend_from_env():
 @pytest.mark.parametrize("hook_mode", _HOOK_MODES)
 def test_disk_backup(hook_mode):
     _test_core(disk_backup.run, hook_mode=hook_mode)
+
+
+@_first_pause_supported
+@_skip_on_lupine
+@pytest.mark.parametrize("hook_mode", _first_pause_hook_modes)
+def test_disk_backup_multi_instance_and_first_pause(hook_mode):
+    _test_core(disk_backup.run_multi_instance_and_first_pause, hook_mode=hook_mode)
+
+
+@_first_pause_supported
+@pytest.mark.parametrize("hook_mode", _first_pause_hook_modes)
+def test_cpu_backup_first_pause(hook_mode):
+    _test_core(cpu_backup.run_backup_policy_first_pause, hook_mode=hook_mode)
 
 
 @_skip_on_xpu

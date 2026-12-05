@@ -80,7 +80,8 @@ _EXPECTED_LUPINE_SKIPS = (
         _LUPINE_SKIP_REASON,
     ),
     *(
-        (f"test/test_examples.py::test_disk_backup[{hook_mode}]", _LUPINE_SKIP_REASON)
+        (f"test/test_examples.py::{test_name}[{hook_mode}]", _LUPINE_SKIP_REASON)
+        for test_name in ("test_disk_backup", "test_disk_backup_multi_instance_and_first_pause")
         for hook_mode in ("preload", "torch")
     ),
 )
