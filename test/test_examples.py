@@ -139,11 +139,42 @@ def test_disk_backup(hook_mode):
     _test_core(disk_backup.run, hook_mode=hook_mode)
 
 
+@_skip_on_xpu
+@_skip_on_musa
+@_skip_on_lupine
+@pytest.mark.skipif(
+    is_mlu()
+    or (
+        torch.version.hip is not None
+        and not re.match(r"\s*(?:[7-9]|[1-9]\d+)(?:\D|$)", str(torch.version.hip))
+    ),
+    reason="disk backup_policy='first_pause' requires CUDA or ROCm >= 7.0",
+)
+@pytest.mark.parametrize("hook_mode", _HOOK_MODES)
+def test_disk_backup_multi_instance_and_first_pause(hook_mode):
+    _test_core(disk_backup.run_multi_instance_and_first_pause, hook_mode=hook_mode)
+
+
 @_linux_cuda_only
 @_skip_on_lupine
 @pytest.mark.parametrize("hook_mode", _HOOK_MODES)
 def test_disk_backup_env_and_set_dir_auto_configure(hook_mode):
     _test_core(disk_backup.run_env_and_set_dir_auto_configure, hook_mode=hook_mode)
+
+
+@_skip_on_xpu
+@_skip_on_musa
+@pytest.mark.skipif(
+    is_mlu()
+    or (
+        torch.version.hip is not None
+        and not re.match(r"\s*(?:[7-9]|[1-9]\d+)(?:\D|$)", str(torch.version.hip))
+    ),
+    reason="backup_policy='first_pause' requires CUDA or ROCm >= 7.0",
+)
+@pytest.mark.parametrize("hook_mode", _HOOK_MODES)
+def test_cpu_backup_first_pause(hook_mode):
+    _test_core(cpu_backup.run_backup_policy_first_pause, hook_mode=hook_mode)
 
 
 @_skip_on_xpu

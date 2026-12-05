@@ -635,6 +635,9 @@ def test_disk_backup_validation_and_capabilities(tmp_path, monkeypatch):
         dict(enable_cpu_backup=True, enable_disk_backup=True),
         dict(enable_cpu_backup="true"),
         dict(enable_disk_backup=1),
+        dict(backup_policy="invalid"),
+        dict(backup_policy=True),
+        dict(backup_policy="first_pause"),
         dict(enable_disk_backup=True, cpu_backup_backend="mmap"),
     ):
         with pytest.raises(ValueError):
@@ -697,3 +700,278 @@ def test_disk_backup_validation_and_capabilities(tmp_path, monkeypatch):
     with pytest.raises(NotImplementedError, match="preload"):
         with tms_old.region(enable_disk_backup=True):
             pass
+
+    stub_impl._check_first_pause_capabilities = (
+        lambda: entrypoint_mod._TorchMemorySaverImpl._check_first_pause_capabilities(stub_impl)
+    )
+    with pytest.raises(NotImplementedError, match="preload"):
+        with tms_old.region(enable_cpu_backup=True, backup_policy="first_pause"):
+            pass
+
+    for ver in (
+        "2.6.0+cu124", "2.7.1", "2.8.0a0+5228986c39", "2.8.0b1",
+        "2.8.0rc1", "2.8.0-rc1", "2.8.0preview1", "2.8.0.dev20250201",
+        "2.8.0+!", "2.8.0+cu128!", "2.8.0.post1garbage", "invalid-ver",
+    ):
+        monkeypatch.setattr(entrypoint_mod.torch, "__version__", ver)
+        assert not entrypoint_mod._torch_supports_detached_mempool_free(), ver
+    for ver in (
+        "2.8", "2.8.0", "2.8.0+cu128", "2.8.0.post1", "2.8.0post1",
+        "2.8.0.post1+cu128", "2.8.1a0+git1234", "1!2.0.0",
+    ):
+        monkeypatch.setattr(entrypoint_mod.torch, "__version__", ver)
+        assert entrypoint_mod._torch_supports_detached_mempool_free(), ver
+
+    fp_impl = SimpleNamespace(
+        _hook_mode="torch",
+        _binary_wrapper=SimpleNamespace(cdll=SimpleNamespace(tms_supports_first_pause_only=lambda: False)),
+    )
+    with pytest.raises(NotImplementedError, match="not supported"):
+        entrypoint_mod._TorchMemorySaverImpl._check_first_pause_capabilities(fp_impl)
+    fp_impl._binary_wrapper.cdll.tms_supports_first_pause_only = lambda: True
+    monkeypatch.setattr(entrypoint_mod.torch, "__version__", "2.7.1")
+    with pytest.raises(NotImplementedError, match="2.8.0"):
+        entrypoint_mod._TorchMemorySaverImpl._check_first_pause_capabilities(fp_impl)
+    monkeypatch.setattr(entrypoint_mod.torch, "__version__", "2.8.0")
+    entrypoint_mod._TorchMemorySaverImpl._check_first_pause_capabilities(fp_impl)
+
+
+def test_nested_first_pause_releases_inner_pool_before_outer_reenters(monkeypatch):
+    events = []
+    pools = []
+
+    class _TrackedPool:
+        def __init__(self, allocator=None):
+            self.name = f"pool{len(pools)}"
+            pools.append(self.name)
+
+        def __del__(self):
+            events.append(("del", self.name))
+
+    cfg = {
+        "tag": b"default",
+        "interesting": False,
+        "cpu": False,
+        "backend": b"pinned",
+        "disk": False,
+        "first": False,
+    }
+    fake_cdll = SimpleNamespace(
+        tms_get_current_tag=lambda: cfg["tag"],
+        tms_get_interesting_region=lambda: cfg["interesting"],
+        tms_get_enable_cpu_backup=lambda: cfg["cpu"],
+        tms_get_cpu_backup_backend=lambda: cfg["backend"],
+        tms_get_enable_disk_backup=lambda: cfg["disk"],
+        tms_get_first_pause_only=lambda: cfg["first"],
+        tms_supports_first_pause_only=lambda: True,
+        tms_set_current_tag=lambda t: cfg.__setitem__("tag", t),
+        tms_set_interesting_region=lambda v: cfg.__setitem__("interesting", v),
+        tms_set_enable_cpu_backup=lambda v: cfg.__setitem__("cpu", v),
+        tms_set_cpu_backup_backend=lambda v: cfg.__setitem__("backend", v),
+        tms_set_enable_disk_backup=lambda v: cfg.__setitem__("disk", v),
+        tms_set_first_pause_only=lambda v: cfg.__setitem__("first", v),
+    )
+
+    def _use_pool(p):
+        name = p.name
+        return SimpleNamespace(
+            __enter__=lambda: events.append(("enter", name)),
+            __exit__=lambda *a: events.append(("exit", name)),
+        )
+
+    monkeypatch.setattr(entrypoint_mod.torch, "__version__", "2.8.0")
+    impl = entrypoint_mod._TorchMemorySaverImpl.__new__(entrypoint_mod._TorchMemorySaverImpl)
+    impl._is_xpu = False
+    impl._is_musa = False
+    impl._hook_mode = "torch"
+    impl._hook_util = SimpleNamespace(get_allocator=lambda: None)
+    impl._device_module = SimpleNamespace(MemPool=_TrackedPool, use_mem_pool=_use_pool, current_device=lambda: 0)
+    impl._binary_wrapper = entrypoint_mod.BinaryWrapper.__new__(entrypoint_mod.BinaryWrapper)
+    impl._binary_wrapper.cdll = fake_cdll
+    impl._mem_pools = entrypoint_mod.defaultdict(lambda: _TrackedPool())
+
+    with impl.region("outer", enable_cpu_backup=True, enable_disk_backup=False, cpu_backup_backend=None):
+        with impl.region(
+            "inner", enable_cpu_backup=True, enable_disk_backup=False, cpu_backup_backend=None, first_pause_only=True
+        ):
+            pass
+
+    assert events.index(("del", "pool1")) < events.index(("enter", "pool0"), 1)
+
+
+def test_first_pause_blocks_cross_thread_pause_on_sibling_instance():
+    import threading
+
+    fake_cdll = SimpleNamespace(
+        tms_get_current_tag=lambda: b"default",
+        tms_get_interesting_region=lambda: False,
+        tms_get_enable_cpu_backup=lambda: False,
+        tms_get_cpu_backup_backend=lambda: b"pinned",
+        tms_get_enable_disk_backup=lambda: False,
+        tms_get_first_pause_only=lambda: False,
+        tms_pause=lambda tag: 0,
+    )
+    impl_a = entrypoint_mod._TorchMemorySaverImpl.__new__(entrypoint_mod._TorchMemorySaverImpl)
+    impl_a._is_xpu = False
+    impl_a._hook_mode = "torch"
+    impl_a._device_module = SimpleNamespace(synchronize=lambda d: None)
+    impl_a._binary_wrapper = SimpleNamespace(cdll=fake_cdll)
+    impl_b = entrypoint_mod._TorchMemorySaverImpl.__new__(entrypoint_mod._TorchMemorySaverImpl)
+    impl_b._is_xpu = False
+    impl_b._hook_mode = "torch"
+    impl_b._device_module = SimpleNamespace(synchronize=lambda d: None)
+    impl_b._binary_wrapper = SimpleNamespace(cdll=fake_cdll)
+    impl_b._affected_devices = lambda tag: []
+
+    entered = threading.Event()
+    release = threading.Event()
+    errors = []
+
+    def _holder():
+        with impl_a._track_first_pause("ro"):
+            entered.set()
+            release.wait(timeout=5)
+
+    t = threading.Thread(target=_holder)
+    t.start()
+    try:
+        assert entered.wait(timeout=5)
+        with pytest.raises(RuntimeError, match="first_pause"):
+            impl_b.pause(None)
+        with pytest.raises(RuntimeError, match="first_pause"):
+            impl_b.pause("")
+        with pytest.raises(RuntimeError, match="first_pause"):
+            impl_b.pause("ro")
+        impl_b.pause("other")
+    except Exception as exc:
+        errors.append(exc)
+    finally:
+        release.set()
+        t.join(timeout=5)
+    assert not errors
+    with pytest.raises(ValueError, match="NUL"):
+        impl_b.pause("ro\x00suffix")
+    with pytest.raises(ValueError, match="NUL"):
+        with entrypoint_mod.TorchMemorySaver().region(tag="ro\x00suffix"):
+            pass
+    impl_b.pause("ro")
+    assert dict(entrypoint_mod._ACTIVE_FIRST_PAUSE_COUNTS) == {}
+
+    pause_entered = threading.Event()
+    pause_release = threading.Event()
+    region_entered = threading.Event()
+    orig_tms_pause = impl_b._binary_wrapper.cdll.tms_pause
+    impl_b._binary_wrapper.cdll.tms_pause = lambda tag_bytes: (
+        pause_entered.set(),
+        pause_release.wait(timeout=5),
+        orig_tms_pause(tag_bytes),
+    )[-1]
+    t_pause = threading.Thread(target=impl_b.pause, args=("ro",))
+    t_pause.start()
+    assert pause_entered.wait(timeout=5)
+    region_starting = threading.Event()
+
+    def _enter_region():
+        region_starting.set()
+        with impl_a._track_first_pause("ro"):
+            region_entered.set()
+
+    t_region = threading.Thread(target=_enter_region)
+    t_region.start()
+    try:
+        assert region_starting.wait(timeout=5)
+        assert not region_entered.wait(timeout=0.1)
+    finally:
+        pause_release.set()
+        t_pause.join(timeout=5)
+        t_region.join(timeout=5)
+        impl_b._binary_wrapper.cdll.tms_pause = orig_tms_pause
+    assert region_entered.is_set()
+    assert dict(entrypoint_mod._ACTIVE_FIRST_PAUSE_COUNTS) == {}
+
+
+def test_first_pause_cross_thread_pool_destruction_deferred(monkeypatch):
+    import threading
+
+    events = []
+    pools = []
+
+    class _TrackedPool:
+        def __init__(self, allocator=None):
+            self.name = f"pool{len(pools)}"
+            pools.append(self.name)
+
+        def __del__(self):
+            events.append(("del", self.name))
+
+    cfg = {
+        "tag": b"default",
+        "interesting": False,
+        "cpu": False,
+        "backend": b"pinned",
+        "disk": False,
+        "first": False,
+    }
+    fake_cdll = SimpleNamespace(
+        tms_get_current_tag=lambda: cfg["tag"],
+        tms_get_interesting_region=lambda: cfg["interesting"],
+        tms_get_enable_cpu_backup=lambda: cfg["cpu"],
+        tms_get_cpu_backup_backend=lambda: cfg["backend"],
+        tms_get_enable_disk_backup=lambda: cfg["disk"],
+        tms_get_first_pause_only=lambda: cfg["first"],
+        tms_supports_first_pause_only=lambda: True,
+        tms_set_current_tag=lambda t: cfg.__setitem__("tag", t),
+        tms_set_interesting_region=lambda v: cfg.__setitem__("interesting", v),
+        tms_set_enable_cpu_backup=lambda v: cfg.__setitem__("cpu", v),
+        tms_set_cpu_backup_backend=lambda v: cfg.__setitem__("backend", v),
+        tms_set_enable_disk_backup=lambda v: cfg.__setitem__("disk", v),
+        tms_set_first_pause_only=lambda v: cfg.__setitem__("first", v),
+    )
+
+    def _use_pool(p):
+        name = p.name
+        return SimpleNamespace(
+            __enter__=lambda: events.append(("enter", name)),
+            __exit__=lambda *a: events.append(("exit", name)),
+        )
+
+    monkeypatch.setattr(entrypoint_mod.torch, "__version__", "2.8.0")
+    impl = entrypoint_mod._TorchMemorySaverImpl.__new__(entrypoint_mod._TorchMemorySaverImpl)
+    impl._is_xpu = False
+    impl._is_musa = False
+    impl._hook_mode = "torch"
+    impl._hook_util = SimpleNamespace(get_allocator=lambda: None)
+    impl._device_module = SimpleNamespace(MemPool=_TrackedPool, use_mem_pool=_use_pool, current_device=lambda: 0)
+    impl._binary_wrapper = entrypoint_mod.BinaryWrapper.__new__(entrypoint_mod.BinaryWrapper)
+    impl._binary_wrapper.cdll = fake_cdll
+    impl._mem_pools = entrypoint_mod.defaultdict(lambda: _TrackedPool())
+
+    a_entered = threading.Event()
+    a_release = threading.Event()
+    errors = []
+
+    def _hold_ordinary_region():
+        try:
+            with impl.region("rw", enable_cpu_backup=True, enable_disk_backup=False, cpu_backup_backend=None):
+                a_entered.set()
+                assert a_release.wait(timeout=5)
+        except Exception as exc:
+            errors.append(exc)
+
+    t_a = threading.Thread(target=_hold_ordinary_region)
+    t_a.start()
+    try:
+        assert a_entered.wait(timeout=5)
+        with impl.region(
+            "ro", enable_cpu_backup=True, enable_disk_backup=False, cpu_backup_backend=None, first_pause_only=True
+        ):
+            pass
+        assert ("exit", "pool1") in events
+        assert ("del", "pool1") not in events
+    finally:
+        a_release.set()
+        t_a.join(timeout=5)
+    assert not errors
+    assert ("del", "pool1") in events
+    assert dict(entrypoint_mod._ACTIVE_POOL_SCOPES) == {}
+    assert dict(entrypoint_mod._DEFERRED_POOLS) == {}

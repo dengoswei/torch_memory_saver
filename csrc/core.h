@@ -52,6 +52,7 @@ struct AllocationMetadata {
     CUcontext alloc_ctx;
 #endif
 #endif
+    bool first_pause_only = false;
 };
 
 class TMS_HIDDEN TorchMemorySaver {
@@ -65,7 +66,8 @@ public:
         const std::string& tag,
         bool enable_cpu_backup,
         CpuBackupKind cpu_backup_kind,
-        bool enable_disk_backup);
+        bool enable_disk_backup,
+        bool first_pause_only = false);
     cudaError_t free(void *ptr);
 
     cudaError_t pause(const std::string& tag);
