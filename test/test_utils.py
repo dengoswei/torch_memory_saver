@@ -627,3 +627,73 @@ def test_disable_suspends_pools_across_devices():
         ("exit", "outer0", False),
     ]
     assert "active_pool_stack" not in entrypoint_mod._THREAD_STATE.__dict__
+
+
+def test_disk_backup_validation_and_capabilities(tmp_path, monkeypatch):
+    tms = TorchMemorySaver()
+    for bad_kwargs in (
+        dict(enable_cpu_backup=True, enable_disk_backup=True),
+        dict(enable_cpu_backup="true"),
+        dict(enable_disk_backup=1),
+        dict(enable_disk_backup=True, cpu_backup_backend="mmap"),
+    ):
+        with pytest.raises(ValueError):
+            with tms.region(**bad_kwargs):
+                pass
+
+    dir_checks = tmp_path / "dir_checks"
+    dir_checks.mkdir()
+    keep_file = dir_checks / "keep.txt"
+    keep_file.write_bytes(b"keep")
+
+    tms_torch = TorchMemorySaver()
+    tms_torch.hook_mode = "torch"
+    with pytest.raises(ValueError, match="NUL"):
+        tms_torch.set_disk_backup_dir("bad\x00path")
+    tms_torch._ensure_initialized()
+    dangling = dir_checks / "dangling"
+    dangling.symlink_to(dir_checks / "missing_target")
+    loop_a = dir_checks / "loop_a"
+    loop_b = dir_checks / "loop_b"
+    loop_a.symlink_to(loop_b)
+    loop_b.symlink_to(loop_a)
+    for bad_dir in (
+        keep_file,
+        keep_file / "child",
+        f"{keep_file}{os.sep}..{os.sep}",
+        dangling,
+        dangling / "child",
+        loop_a,
+        loop_a / "child",
+    ):
+        with pytest.raises(RuntimeError, match="directory"):
+            tms_torch.set_disk_backup_dir(str(bad_dir))
+    lazy_missing = dir_checks / "lazy_missing" / "nested"
+    tms_torch.set_disk_backup_dir(str(lazy_missing))
+    assert not (dir_checks / "lazy_missing").exists()
+
+    monkeypatch.setattr(entrypoint_mod.torch.version, "hip", None)
+    entrypoint_mod._TorchMemorySaverImpl._check_disk_capabilities(SimpleNamespace(_is_xpu=False))
+    with pytest.raises(NotImplementedError, match="Intel XPU"):
+        entrypoint_mod._TorchMemorySaverImpl._check_disk_capabilities(SimpleNamespace(_is_xpu=True))
+    for bad_hip in ("6.4.0", "invalid"):
+        monkeypatch.setattr(entrypoint_mod.torch.version, "hip", bad_hip)
+        with pytest.raises(NotImplementedError, match="ROCm < 7.0"):
+            entrypoint_mod._TorchMemorySaverImpl._check_disk_capabilities(SimpleNamespace(_is_xpu=False))
+    for ok_hip in ("7.0.0", "7.1.25421-32f9fa6ca5"):
+        monkeypatch.setattr(entrypoint_mod.torch.version, "hip", ok_hip)
+        entrypoint_mod._TorchMemorySaverImpl._check_disk_capabilities(SimpleNamespace(_is_xpu=False))
+
+    stub_impl = SimpleNamespace(
+        _is_xpu=False,
+        _binary_wrapper=SimpleNamespace(cdll=SimpleNamespace()),
+    )
+    stub_impl._check_disk_capabilities = lambda: entrypoint_mod._TorchMemorySaverImpl._check_disk_capabilities(stub_impl)
+    stub_impl.region = lambda **kw: entrypoint_mod._TorchMemorySaverImpl.region(stub_impl, **kw)
+    tms_old = TorchMemorySaver()
+    tms_old._impl = stub_impl
+    with pytest.raises(NotImplementedError, match="preload"):
+        tms_old.set_disk_backup_dir(str(dir_checks))
+    with pytest.raises(NotImplementedError, match="preload"):
+        with tms_old.region(enable_disk_backup=True):
+            pass

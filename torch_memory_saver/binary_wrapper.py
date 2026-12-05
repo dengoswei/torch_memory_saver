@@ -61,7 +61,13 @@ def _setup_function_signatures(cdll):
     cdll.tms_get_cpu_backup_pointer.argtypes = [ctypes.POINTER(ctypes.c_uint8), ctypes.c_uint64]
     cdll.tms_get_cpu_backup_pointer.restype = ctypes.POINTER(ctypes.c_uint8)
 
-    # XPU-only symbols.
+    # Optional symbols gated for older LD_PRELOAD binaries and XPU builds.
+    if hasattr(cdll, "tms_set_disk_backup_dir_checked"):
+        cdll.tms_set_disk_backup_dir_checked.argtypes = [ctypes.c_char_p]
+        cdll.tms_set_disk_backup_dir_checked.restype = ctypes.c_char_p
+    if hasattr(cdll, "tms_is_disk_backup_configured"):
+        cdll.tms_is_disk_backup_configured.argtypes = []
+        cdll.tms_is_disk_backup_configured.restype = ctypes.c_bool
     if hasattr(cdll, "tms_xpu_prewarm_devices"):
         cdll.tms_xpu_prewarm_devices.argtypes = [ctypes.c_int]
         cdll.tms_xpu_prewarm_devices.restype = None

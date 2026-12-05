@@ -82,7 +82,7 @@ private:
 #endif
 
 TorchMemorySaver::TorchMemorySaver()
-    : disk_backend_(compute_disk_backup_dir_from_env(), compute_disk_chunk_bytes_from_env()) {
+    : disk_backend_(compute_disk_backup_dir_from_env(), 0) {
 #if TMS_SUPPORTS_RETAIN_CPU_BACKUP
     retain_cpu_backup_.store(get_bool_env_var("TMS_RETAIN_CPU_BACKUP"));
 #endif
@@ -122,6 +122,10 @@ cudaError_t TorchMemorySaver::malloc(
     return XPUImplementation::xpu_malloc(ptr, device, raw_size, tag, enable_cpu_backup, allocation_metadata_, allocator_metadata_mutex_);
 
 #else
+    if (enable_disk_backup) {
+        const std::lock_guard<std::mutex> lock(allocator_metadata_mutex_);
+        disk_backend_.require_configured();
+    }
     const size_t allocation_size = CUDAUtils::cu_mem_get_allocation_size(raw_size, device);
     const uint64_t memory_margin_bytes = memory_margin_bytes_.load();
     if (memory_margin_bytes > 0) {
@@ -213,6 +217,7 @@ cudaError_t TorchMemorySaver::free(void *ptr) {
     cpu_backuper::release(metadata.cpu_backup);
 
     if (metadata.enable_disk_backup) {
+        const std::lock_guard<std::mutex> lock(allocator_metadata_mutex_);
         disk_backend_.release(metadata.disk);
     }
 
@@ -385,8 +390,11 @@ cudaError_t TorchMemorySaver::resume(const std::string& tag) {
                 cpu_backuper::release(metadata.cpu_backup);
             }
         } else if (metadata.enable_disk_backup) {
-            ScopedCudaDevice dev_guard(metadata);
-            disk_backend_.onload(ptr, metadata.raw_size, metadata.disk);
+            {
+                ScopedCudaDevice dev_guard(metadata);
+                disk_backend_.onload(ptr, metadata.raw_size, metadata.disk);
+            }
+            disk_backend_.release(metadata.disk);
         }
 
 #ifdef TMS_DEBUG_LOG
