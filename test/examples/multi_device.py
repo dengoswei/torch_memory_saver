@@ -21,7 +21,8 @@ def run(hook_mode: str):
 
     set_device(1)
 
-    with torch_memory_saver.region():
+    # CPU backup copies must run on the allocation's device, not the current one.
+    with torch_memory_saver.region(enable_cpu_backup=True):
         dev0_a = torch.full((100_000_000,), 10, dtype=torch.uint8, device=f'{device}:0')
 
     checker.check_and_update("alloc dev0_a", min_delta=(80_000_000, -_NOISE_BYTES))
@@ -38,6 +39,7 @@ def run(hook_mode: str):
 
     torch_memory_saver.pause()
     torch_memory_saver.resume()
+    assert torch.all(dev0_a == 10).item(), "dev0 CPU backup not restored across devices"
 
     checker.check_and_update("End", min_delta=(-_NOISE_BYTES, -_NOISE_BYTES))
 

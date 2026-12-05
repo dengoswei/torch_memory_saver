@@ -3,13 +3,21 @@
 #include <cstdint>
 #include <string>
 
+#ifndef TMS_HIDDEN
+#if defined(__GNUC__) || defined(__clang__)
+#define TMS_HIDDEN __attribute__((visibility("hidden")))
+#else
+#define TMS_HIDDEN
+#endif
+#endif
+
 struct DiskBackupSlot {
     std::string path;
 };
 
 // Spills paused GPU allocations to per-allocation files, streaming through one
 // shared pinned staging buffer. dir_ must be a real disk mount, not tmpfs.
-class DiskBackend {
+class TMS_HIDDEN DiskBackend {
 public:
     DiskBackend(std::string dir, size_t chunk_bytes);
 
@@ -31,5 +39,5 @@ private:
     bool checked_fs_ = false;
 };
 
-std::string compute_disk_backup_dir_from_env();
-size_t compute_disk_chunk_bytes_from_env();
+TMS_HIDDEN std::string compute_disk_backup_dir_from_env();
+TMS_HIDDEN size_t compute_disk_chunk_bytes_from_env();

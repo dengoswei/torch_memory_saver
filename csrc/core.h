@@ -51,7 +51,7 @@ struct AllocationMetadata {
 #endif
 };
 
-class TorchMemorySaver {
+class TMS_HIDDEN TorchMemorySaver {
 public:
     static TorchMemorySaver& instance();
 

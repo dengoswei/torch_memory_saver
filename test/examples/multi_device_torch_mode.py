@@ -14,15 +14,24 @@ Run directly:
   python test/examples/multi_device_torch_mode.py torch
 """
 
+import gc
 import sys
 
 import torch
 
 from torch_memory_saver import torch_memory_saver
-from torch_memory_saver.testing_utils import get_and_print_gpu_memory, get_device
+from torch_memory_saver.testing_utils import get_and_print_gpu_memory, get_device, is_musa
 
 _ALLOC_BYTES = 256 * 1024 * 1024 * 4  # 256M float32 = 1 GiB
 _FREED_GIB = 0.8  # expected drop/restore, with slack for alignment/noise
+
+
+def _supports_implicit_pool_release() -> bool:
+    if not is_musa():
+        return True
+    from torch_memory_saver.musa_pool import _NEEDS_EXPLICIT_RELEASE
+
+    return not _NEEDS_EXPLICIT_RELEASE
 
 
 def run(hook_mode: str):
@@ -65,6 +74,18 @@ def run(hook_mode: str):
     assert (resume1 - pause1) > _FREED_GIB, "device 1 not re-committed on resume"
     assert float(a[0]) == 2.0, "device 0 tensor unusable after resume"
     assert float(b[0]) == 2.0, "device 1 tensor unusable after resume"
+    assert mod.current_device() == d1
+    del a
+    if _supports_implicit_pool_release():
+        for k in [k for k in torch_memory_saver._impl._mem_pools if k[-1] == d0]:
+            del torch_memory_saver._impl._mem_pools[k]
+    mod.empty_cache()
+    gc.collect()
+    if _supports_implicit_pool_release():
+        free0 = used_gib(d0)
+        assert (resume0 - free0) > _FREED_GIB, "device 0 not freed after MemPool disposal"
+    assert mod.current_device() == d1
+
     print("multi_device_torch_mode OK")
 
 
