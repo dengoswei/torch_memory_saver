@@ -100,13 +100,17 @@ cudaError_t TorchMemorySaver::malloc(
     const std::string& tag,
     const bool enable_cpu_backup,
     const CpuBackupKind cpu_backup_kind,
-    const bool enable_disk_backup) {
+    const bool enable_disk_backup,
+    const bool first_pause_only) {
     // Enforce here, not only in the Python layer: an assert is stripped under
     // python -O and bypassed by direct C-API / env-var use.
+    SIMPLE_CHECK(!first_pause_only || enable_cpu_backup || enable_disk_backup,
+                 "backup_policy='first_pause' requires enable_cpu_backup or enable_disk_backup");
     SIMPLE_CHECK(!(enable_cpu_backup && enable_disk_backup),
                  "cpu_backup and disk_backup are mutually exclusive");
 #if TMS_ROCM_LEGACY_CHUNKED
     SIMPLE_CHECK(!enable_disk_backup, "disk backup is not supported on the ROCm 6.x legacy chunked path");
+    SIMPLE_CHECK(!first_pause_only, "backup_policy='first_pause' is not supported on the ROCm 6.x legacy chunked path");
     return ROCmHIPImplementation::rocm_malloc(
         ptr,
         device,
@@ -119,9 +123,13 @@ cudaError_t TorchMemorySaver::malloc(
 
 #elif defined(USE_XPU)
     SIMPLE_CHECK(!enable_disk_backup, "disk backup is not supported on Intel XPU");
+    SIMPLE_CHECK(!first_pause_only, "backup_policy='first_pause' is not supported on Intel XPU");
     return XPUImplementation::xpu_malloc(ptr, device, raw_size, tag, enable_cpu_backup, allocation_metadata_, allocator_metadata_mutex_);
 
 #else
+#if defined(USE_MUSA) || defined(USE_MLU)
+    SIMPLE_CHECK(!first_pause_only, "backup_policy='first_pause' is not supported on MUSA or MLU");
+#endif
     if (enable_disk_backup) {
         const std::lock_guard<std::mutex> lock(allocator_metadata_mutex_);
         disk_backend_.require_configured();
@@ -167,6 +175,7 @@ cudaError_t TorchMemorySaver::malloc(
 #if defined(USE_CUDA)
                 , alloc_ctx
 #endif
+                , first_pause_only
             }
         );
     }
@@ -308,11 +317,21 @@ cudaError_t TorchMemorySaver::pause(const std::string& tag) {
         }
 
         if (metadata.enable_cpu_backup) {
-            ScopedCudaDevice dev_guard(metadata);
-            cpu_backuper::offload(ptr, metadata.raw_size, metadata.cpu_backup);
+            if (metadata.first_pause_only && metadata.cpu_backup.data != nullptr) {
+                SIMPLE_CHECK(metadata.cpu_backup.size == metadata.raw_size,
+                             "first_pause cpu_backup slot size mismatch on skip");
+            } else {
+                ScopedCudaDevice dev_guard(metadata);
+                cpu_backuper::offload(ptr, metadata.raw_size, metadata.cpu_backup);
+            }
         } else if (metadata.enable_disk_backup) {
-            ScopedCudaDevice dev_guard(metadata);
-            disk_backend_.offload(ptr, metadata.raw_size, metadata.disk);
+            if (metadata.first_pause_only && metadata.disk.populated) {
+                SIMPLE_CHECK(metadata.disk.fd >= 0 && metadata.disk.logical_bytes == metadata.raw_size,
+                             "first_pause disk slot state mismatch on skip");
+            } else {
+                ScopedCudaDevice dev_guard(metadata);
+                disk_backend_.offload(ptr, metadata.raw_size, metadata.disk);
+            }
         }
 
         CURESULT_CHECK(cuMemUnmap((CUdeviceptr) ptr, metadata.allocation_size));
@@ -386,7 +405,7 @@ cudaError_t TorchMemorySaver::resume(const std::string& tag) {
                 cpu_backuper::onload(
                     ptr, metadata.raw_size, metadata.device, metadata.cpu_backup);
             }
-            if (!retain_cpu_backup) {
+            if (!retain_cpu_backup && !metadata.first_pause_only) {
                 cpu_backuper::release(metadata.cpu_backup);
             }
         } else if (metadata.enable_disk_backup) {
@@ -394,7 +413,9 @@ cudaError_t TorchMemorySaver::resume(const std::string& tag) {
                 ScopedCudaDevice dev_guard(metadata);
                 disk_backend_.onload(ptr, metadata.raw_size, metadata.disk);
             }
-            disk_backend_.release(metadata.disk);
+            if (!metadata.first_pause_only) {
+                disk_backend_.release(metadata.disk);
+            }
         }
 
 #ifdef TMS_DEBUG_LOG

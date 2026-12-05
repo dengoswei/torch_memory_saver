@@ -82,7 +82,7 @@ torch_memory_saver.resume()
 assert tensor1[0] == 42, "content is kept unchanged"
 ```
 
-The default host shadow is pinned (`cpu_backup_backend="pinned"`). If process RSS remains resident after a non-retaining resume with the pinned backend, CUDA/MUSA users can select `cpu_backup_backend="mmap"` (or `TMS_INIT_CPU_BACKUP_BACKEND=mmap`) so releasing the host shadow uses `munmap` instead of `cudaFreeHost`. Both backends release the host shadow on resume unless retention is enabled.
+The default host shadow is pinned (`cpu_backup_backend="pinned"`). If process RSS remains resident after a non-retaining resume with the pinned backend, CUDA/MUSA/MLU users can select `cpu_backup_backend="mmap"` (or `TMS_INIT_CPU_BACKUP_BACKEND=mmap`) so releasing the host shadow uses `munmap` instead of `cudaFreeHost`. Both backends release mutable (`backup_policy="every_pause"`) host shadows on resume unless retention is enabled.
 
 ```python
 with torch_memory_saver.region(enable_cpu_backup=True, cpu_backup_backend="mmap"):
@@ -104,25 +104,28 @@ Set `TMS_RETAIN_CPU_BACKUP=1` before process startup to enable the same policy,
 including for preload mode. Retention needs CUDA, MUSA, MLU or ROCm 7+ and can consume host RAM
 equal to the backed-up allocations. While enabled, `get_cpu_backup` continues
 to expose the retained backup after resume. Without retention on CUDA, MUSA, MLU or ROCm 7+,
-`get_cpu_backup` is only valid while allocations are paused.
+`get_cpu_backup` for mutable (`backup_policy="every_pause"`) allocations is only valid while
+paused.
 
-The retention policy is consulted on resume. Setting it to `False` does not eagerly free
-backups for active allocations; they are released by a later non-retaining
-resume, when the allocation is freed, or when the process exits.
+The retention policy applies only to mutable (`backup_policy="every_pause"`) CPU backups;
+`backup_policy="first_pause"` CPU backups stay retained across resume until the allocation
+is freed. Setting `retain_cpu_backup` to `False` does not eagerly free active mutable backups;
+they are released by a later non-retaining resume, when the allocation is freed, or when the process exits.
 
-### Direct Disk Backup
+### Direct Disk Backup and `backup_policy="first_pause"`
 
-Pass `enable_disk_backup=True` (mutually exclusive with `enable_cpu_backup=True`) for Linux CUDA `O_DIRECT` disk offload:
+Pass `enable_disk_backup=True` (mutually exclusive with `enable_cpu_backup=True`) for Linux CUDA `O_DIRECT` disk offload, and set `backup_policy="first_pause"` (default `"every_pause"`) on CPU or disk regions for frozen weights so only the first `pause()` writes the backup while later pauses skip redundant copies:
 
 ```python
 torch_memory_saver.set_disk_backup_dir("/mnt/nvme/tms_spill")
 
-with torch_memory_saver.region(tag="spill", enable_disk_backup=True):
-    tensor1 = torch.empty((1024, 1024), device="cuda")
+with torch_memory_saver.region(tag="frozen", enable_disk_backup=True, backup_policy="first_pause"):
+    frozen_weights = torch.empty((1024, 1024), device="cuda")
 ```
 
+- `backup_policy="first_pause"` requires `enable_cpu_backup=True` or `enable_disk_backup=True`, must exit its `region()` scope before `pause()`, targets only the current device (`with torch.cuda.device(d):` outside `region()`), allocates inside a dedicated `MemPool` per `region()` call (group frozen weights together to avoid per-call pool fragmentation), and requires PyTorch `>= 2.8.0` in `hook_mode="torch"` (unsupported on XPU, MUSA, MLU, and ROCm `< 7.0`).
 - On Linux CUDA, `enable_disk_backup=True` strictly requires a non-`tmpfs`/`ramfs` filesystem supporting `O_DIRECT` (page-aligned `>= 4 KB` direct I/O; no buffered fallback on Linux CUDA). Configure a directory first via `set_disk_backup_dir(path)` or `TMS_DISK_BACKUP_DIR`; placement is process-wide immutable once configured.
-- Spill files use anonymous unlinked file descriptors (`O_DIRECT | O_CLOEXEC` on Linux CUDA; `O_CLOEXEC` buffered on ROCm 7.0+, MUSA, and MLU), holding one open FD per paused allocation (mind `RLIMIT_NOFILE`), released on `resume()`, and reclaimed once the last holder closes its copy (note plain `fork()` without `exec()` inherits open FDs).
+- Spill files use anonymous unlinked file descriptors (`O_DIRECT | O_CLOEXEC` on Linux CUDA; `O_CLOEXEC` buffered on ROCm 7.0+, MUSA, and MLU), holding one open FD per paused allocation (mind `RLIMIT_NOFILE`), released on `resume()` for mutable allocations or `free()` for `backup_policy="first_pause"`, and reclaimed once the last holder closes its copy (note plain `fork()` without `exec()` inherits open FDs).
 - On ROCm 7.0+, MUSA, and MLU, it uses buffered `pread`/`pwrite` with a pinned staging buffer (defaulting to `/tmp`, configurable via `set_disk_backup_dir()` / `TMS_DISK_BACKUP_DIR`); unsupported on XPU and ROCm `< 7.0`.
 
 ### CUDA Expandable Segments

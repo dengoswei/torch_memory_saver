@@ -11,6 +11,7 @@ from collections import defaultdict
 from contextlib import contextmanager, nullcontext
 from typing import Literal, Optional
 import torch
+from torch.torch_version import TorchVersion
 
 from .binary_wrapper import BinaryWrapper
 from .hooks.base import HookUtilBase, HookMode
@@ -20,9 +21,24 @@ logger = logging.getLogger(__name__)
 
 _TAG_DEFAULT = "default"
 CpuBackupBackend = Literal["mmap", "pinned"]
+BackupPolicy = Literal["every_pause", "first_pause"]
 _EXPANDABLE_SEGMENTS_LOCK = threading.Lock()
 _expandable_guard_depth = 0
 _expandable_was_enabled = False
+_FIRST_PAUSE_LOCK = threading.Lock()
+_ACTIVE_FIRST_PAUSE_COUNTS: dict[tuple[HookMode, str], int] = defaultdict(int)
+_POOL_SCOPE_LOCK = threading.Lock()
+_ACTIVE_POOL_SCOPES: dict[int, int] = defaultdict(int)
+_DEFERRED_POOLS: dict[int, list] = defaultdict(list)
+
+
+def _torch_supports_detached_mempool_free() -> bool:
+    # PyTorch < 2.8.0 final selects a MemPool block's deleter via active MemPoolContext,
+    # so retiring the pool before tensor free dispatches plain cudaFree (pytorch/pytorch#146431).
+    try:
+        return bool(TorchVersion(str(getattr(torch, "__version__", ""))) >= (2, 8, 0))
+    except TypeError:
+        return False
 
 
 def _validate_disk_backup_dir_path(path: str) -> None:
@@ -37,12 +53,24 @@ def _validate_disk_backup_dir_path(path: str) -> None:
             raise RuntimeError("direct disk backup: disk backup directory must be a directory")
 
 
-def _validate_region_backup_flags(enable_cpu_backup: bool, enable_disk_backup: bool) -> None:
+def _validate_region_backup_flags(
+    enable_cpu_backup: bool,
+    enable_disk_backup: bool,
+    backup_policy: BackupPolicy,
+) -> None:
     for name, val in (("enable_cpu_backup", enable_cpu_backup), ("enable_disk_backup", enable_disk_backup)):
         if not isinstance(val, bool):
             raise ValueError(f"{name} must be a bool, got {val!r}")
     if enable_cpu_backup and enable_disk_backup:
         raise ValueError("enable_cpu_backup and enable_disk_backup are mutually exclusive")
+    if backup_policy not in ("every_pause", "first_pause"):
+        raise ValueError(
+            f"backup_policy must be 'every_pause' or 'first_pause', got {backup_policy!r}"
+        )
+    if backup_policy == "first_pause" and not (enable_cpu_backup or enable_disk_backup):
+        raise ValueError(
+            "backup_policy='first_pause' requires enable_cpu_backup=True or enable_disk_backup=True"
+        )
 
 
 class TorchMemorySaver:
@@ -57,8 +85,9 @@ class TorchMemorySaver:
         enable_cpu_backup: bool = False,
         enable_disk_backup: bool = False,
         cpu_backup_backend: Optional[CpuBackupBackend] = None,
+        backup_policy: BackupPolicy = "every_pause",
     ):
-        """Context manager for memory saving with optional tag.
+        """Context manager for memory saving with optional tag and backup policy.
 
         enable_disk_backup spills paused memory to files instead of a CPU
         buffer; mutually exclusive with enable_cpu_backup. On Linux CUDA this
@@ -72,8 +101,18 @@ class TorchMemorySaver:
         "pinned" (default; cudaMallocHost/hipHostMalloc/musaMallocHost) or "mmap"
         (reclaimable RSS on CUDA/MUSA/MLU). ROCm is pinned-only. XPU uses pageable
         malloc and does not take cpu_backup_backend.
+
+        backup_policy controls when backups are written: "every_pause" (default)
+        writes on each pause, while "first_pause" keeps the first pause's CPU or
+        disk backup across resumes and skips D2H/disk writes on later pauses
+        (intended for frozen weights; with `hook_mode="torch"` this requires
+        PyTorch >= 2.8.0 final, and is unsupported on XPU, MUSA, MLU, and legacy
+        chunked ROCm < 7.0).
         """
-        _validate_region_backup_flags(enable_cpu_backup, enable_disk_backup)
+        if not isinstance(tag, str) or "\x00" in tag:
+            raise ValueError("tag must be a str without NUL")
+        _validate_region_backup_flags(enable_cpu_backup, enable_disk_backup, backup_policy)
+        first_pause_only = backup_policy == "first_pause"
         self._validate_cpu_backup_backend(enable_cpu_backup, cpu_backup_backend)
         self._ensure_initialized()
         with self._impl.region(
@@ -81,6 +120,7 @@ class TorchMemorySaver:
             enable_cpu_backup=enable_cpu_backup,
             enable_disk_backup=enable_disk_backup,
             cpu_backup_backend=cpu_backup_backend,
+            first_pause_only=first_pause_only,
         ):
             yield
 
@@ -279,6 +319,37 @@ class _TorchMemorySaverImpl:
                     "TorchMemorySaver disk backup is not supported on ROCm < 7.0."
                 )
 
+    def _check_first_pause_capabilities(self) -> None:
+        cdll = self._binary_wrapper.cdll
+        if not hasattr(cdll, "tms_supports_first_pause_only"):
+            raise NotImplementedError(
+                "Loaded preload binary does not support backup_policy='first_pause'; update LD_PRELOAD."
+            )
+        if not cdll.tms_supports_first_pause_only():
+            raise NotImplementedError(
+                "TorchMemorySaver backup_policy='first_pause' is not supported on this backend."
+            )
+        if self._hook_mode == "torch" and not _torch_supports_detached_mempool_free():
+            raise NotImplementedError(
+                "TorchMemorySaver backup_policy='first_pause' with hook_mode='torch' requires "
+                "PyTorch >= 2.8.0 final (excluding 2.8.0 prereleases)."
+            )
+
+    @contextmanager
+    def _track_first_pause(self, tag: str):
+        key = (self._hook_mode, tag)
+        with _FIRST_PAUSE_LOCK:
+            _ACTIVE_FIRST_PAUSE_COUNTS[key] += 1
+        try:
+            yield
+        finally:
+            with _FIRST_PAUSE_LOCK:
+                remaining = _ACTIVE_FIRST_PAUSE_COUNTS[key] - 1
+                if remaining <= 0:
+                    _ACTIVE_FIRST_PAUSE_COUNTS.pop(key, None)
+                else:
+                    _ACTIVE_FIRST_PAUSE_COUNTS[key] = remaining
+
     @contextmanager
     def region(
         self,
@@ -286,6 +357,7 @@ class _TorchMemorySaverImpl:
         enable_cpu_backup: bool,
         enable_disk_backup: bool,
         cpu_backup_backend: Optional[CpuBackupBackend],
+        first_pause_only: bool = False,
     ):
         if is_mlu():
             _sanity_checks()
@@ -301,6 +373,8 @@ class _TorchMemorySaverImpl:
                     "configure disk backup first: call set_disk_backup_dir(path) "
                     "or set TMS_DISK_BACKUP_DIR"
                 )
+        if first_pause_only:
+            self._check_first_pause_capabilities()
         # See https://github.com/fzyzcjy/torch_memory_saver/pull/20#issuecomment-3047099047
         # Key by device too: a MemPool is bound to its creation device, so a
         # multi-device process must not reuse one device's pool on another.
@@ -319,16 +393,22 @@ class _TorchMemorySaverImpl:
             resolved_cpu_backup_backend,
             device,
         )
-        mem_pool = self._mem_pools[key]
         with _suspend_cuda_expandable_segments():
-            with self._use_thread_mem_pool(device, mem_pool):
-                with self._with_region_config(
-                    tag=tag,
-                    enable_cpu_backup=enable_cpu_backup,
-                    enable_disk_backup=enable_disk_backup,
-                    cpu_backup_backend=cpu_backup_backend,
-                ):
-                    yield
+            with self._use_thread_mem_pool(
+                device,
+                self._device_module.MemPool(allocator=self._hook_util.get_allocator())
+                if first_pause_only
+                else self._mem_pools[key],
+            ):
+                with (self._track_first_pause(tag) if first_pause_only else nullcontext()):
+                    with self._with_region_config(
+                        tag=tag,
+                        enable_cpu_backup=enable_cpu_backup,
+                        enable_disk_backup=enable_disk_backup,
+                        cpu_backup_backend=cpu_backup_backend,
+                        first_pause_only=first_pause_only,
+                    ):
+                        yield
 
     @contextmanager
     def _use_thread_mem_pool(self, device: int, pool):
@@ -336,30 +416,49 @@ class _TorchMemorySaverImpl:
         # so suspend any active outer TMS scope on this thread while keeping its MemPool alive.
         def _enter(p):
             dev_ctx = getattr(self._device_module, "device", None)
-            with (dev_ctx(device) if callable(dev_ctx) and self._current_device() != device else nullcontext()):
-                ctx = self._device_module.use_mem_pool(p)
-                ctx.__enter__()
+            with _POOL_SCOPE_LOCK:
+                try:
+                    with (dev_ctx(device) if callable(dev_ctx) and self._current_device() != device else nullcontext()):
+                        ctx = self._device_module.use_mem_pool(p)
+                        ctx.__enter__()
+                except BaseException:
+                    if _ACTIVE_POOL_SCOPES[device]:
+                        _DEFERRED_POOLS[device].append(p)
+                    raise
+                _ACTIVE_POOL_SCOPES[device] += 1
                 return ctx
 
         stack = _THREAD_STATE.__dict__.setdefault("active_pool_stack", [])
         outer = stack[-1] if stack else None
         if outer is not None:
-            outer[1].__exit__(None, None, None)
-            outer[1] = None
+            with _POOL_SCOPE_LOCK:
+                outer[1].__exit__(None, None, None)
+                outer[1] = None
+                _ACTIVE_POOL_SCOPES[outer[3]] -= 1
+                if not _ACTIVE_POOL_SCOPES[outer[3]]:
+                    _ACTIVE_POOL_SCOPES.pop(outer[3], None)
+                    _DEFERRED_POOLS.pop(outer[3], None)
         try:
-            # Drop local refs before the outer finally re-enters `outer`: PyTorch's
-            # MemPool::~MemPool() asserts captures_underway.empty().
-            entry = [pool, _enter(pool), _enter]
+            # Drop local refs under _POOL_SCOPE_LOCK before outer re-enters (or defer if another
+            # thread is active on `device`): PyTorch's MemPool::~MemPool() asserts captures_underway.empty().
+            entry = [pool, _enter(pool), _enter, device]
             pool = None
             stack.append(entry)
             try:
                 yield
             finally:
                 popped = stack.pop()
-                try:
-                    popped[1].__exit__(*sys.exc_info())
-                finally:
-                    popped.clear()
+                with _POOL_SCOPE_LOCK:
+                    try:
+                        popped[1].__exit__(*sys.exc_info())
+                    finally:
+                        _ACTIVE_POOL_SCOPES[device] -= 1
+                        if _ACTIVE_POOL_SCOPES[device]:
+                            _DEFERRED_POOLS[device].append(popped[0])
+                        else:
+                            _ACTIVE_POOL_SCOPES.pop(device, None)
+                            _DEFERRED_POOLS.pop(device, None)
+                        popped.clear()
         finally:
             if outer is not None:
                 outer[1] = outer[2](outer[0])
@@ -400,6 +499,7 @@ class _TorchMemorySaverImpl:
         enable_cpu_backup: bool,
         cpu_backup_backend: Optional[CpuBackupBackend],
         enable_disk_backup: bool = False,
+        first_pause_only: bool = False,
     ):
         cdll = self._binary_wrapper.cdll
         orig_tag = cdll.tms_get_current_tag().decode("utf-8")
@@ -407,6 +507,9 @@ class _TorchMemorySaverImpl:
         orig_enable_cpu_backup = cdll.tms_get_enable_cpu_backup()
         orig_cpu_backup_backend = cdll.tms_get_cpu_backup_backend().decode("utf-8")
         orig_enable_disk_backup = cdll.tms_get_enable_disk_backup()
+        orig_first_pause_only = (
+            cdll.tms_get_first_pause_only() if hasattr(cdll, "tms_get_first_pause_only") else None
+        )
         expected_cpu_backup_backend = cpu_backup_backend or orig_cpu_backup_backend
 
         self._binary_wrapper.set_config(
@@ -415,6 +518,7 @@ class _TorchMemorySaverImpl:
             enable_cpu_backup=enable_cpu_backup,
             cpu_backup_backend=cpu_backup_backend,
             enable_disk_backup=enable_disk_backup,
+            first_pause_only=first_pause_only,
         )
 
         if self._is_musa:
@@ -435,12 +539,15 @@ class _TorchMemorySaverImpl:
             )
             assert cdll.tms_get_enable_disk_backup() == enable_disk_backup
             assert cdll.tms_get_current_tag().decode("utf-8") == tag
+            if orig_first_pause_only is not None:
+                assert cdll.tms_get_first_pause_only() == first_pause_only
             self._binary_wrapper.set_config(
                 tag=orig_tag,
                 interesting_region=orig_interesting_region,
                 enable_cpu_backup=orig_enable_cpu_backup,
                 cpu_backup_backend=orig_cpu_backup_backend,
                 enable_disk_backup=orig_enable_disk_backup,
+                first_pause_only=bool(orig_first_pause_only),
             )
 
     @contextmanager
@@ -505,9 +612,21 @@ class _TorchMemorySaverImpl:
             self._musa_disable_lock.release()
 
     def pause(self, tag: Optional[str]):
-        self._sync_affected_devices(tag)
-        tag_bytes = tag.encode("utf-8") if tag else None
-        ret = self._binary_wrapper.cdll.tms_pause(tag_bytes)
+        if "\x00" in (tag or ""):
+            raise ValueError("tag must not contain NUL")
+        with _FIRST_PAUSE_LOCK:
+            if (
+                any(mode == self._hook_mode for mode, _ in _ACTIVE_FIRST_PAUSE_COUNTS)
+                if not tag
+                else (self._hook_mode, tag) in _ACTIVE_FIRST_PAUSE_COUNTS
+            ):
+                raise RuntimeError(
+                    "Cannot call pause() while inside an active backup_policy='first_pause' region; "
+                    "exit the first_pause region first."
+                )
+            self._sync_affected_devices(tag)
+            tag_bytes = tag.encode("utf-8") if tag else None
+            ret = self._binary_wrapper.cdll.tms_pause(tag_bytes)
         if self._is_xpu and ret != 0:
             raise RuntimeError(
                 f"torch_memory_saver.pause(tag={tag!r}) partially failed "

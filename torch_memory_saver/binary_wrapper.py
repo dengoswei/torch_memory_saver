@@ -23,6 +23,7 @@ class BinaryWrapper:
         enable_cpu_backup: bool,
         cpu_backup_backend: Optional[str] = None,
         enable_disk_backup: bool = False,
+        first_pause_only: bool = False,
     ):
         self.cdll.tms_set_current_tag(tag.encode("utf-8"))
         self.cdll.tms_set_interesting_region(interesting_region)
@@ -30,6 +31,8 @@ class BinaryWrapper:
         if cpu_backup_backend is not None:
             self.cdll.tms_set_cpu_backup_backend(cpu_backup_backend.encode("utf-8"))
         self.cdll.tms_set_enable_disk_backup(enable_disk_backup)
+        if hasattr(self.cdll, "tms_set_first_pause_only"):
+            self.cdll.tms_set_first_pause_only(first_pause_only)
 
 
 def _setup_function_signatures(cdll):
@@ -62,6 +65,13 @@ def _setup_function_signatures(cdll):
     cdll.tms_get_cpu_backup_pointer.restype = ctypes.POINTER(ctypes.c_uint8)
 
     # Optional symbols gated for older LD_PRELOAD binaries and XPU builds.
+    if hasattr(cdll, "tms_set_first_pause_only"):
+        cdll.tms_set_first_pause_only.argtypes = [ctypes.c_bool]
+        cdll.tms_get_first_pause_only.argtypes = []
+        cdll.tms_get_first_pause_only.restype = ctypes.c_bool
+    if hasattr(cdll, "tms_supports_first_pause_only"):
+        cdll.tms_supports_first_pause_only.argtypes = []
+        cdll.tms_supports_first_pause_only.restype = ctypes.c_bool
     if hasattr(cdll, "tms_set_disk_backup_dir_checked"):
         cdll.tms_set_disk_backup_dir_checked.argtypes = [ctypes.c_char_p]
         cdll.tms_set_disk_backup_dir_checked.restype = ctypes.c_char_p
