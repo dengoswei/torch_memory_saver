@@ -114,5 +114,18 @@ def run(hook_mode: str):
     print("\n🎉 All nested region tests passed!")
 
 
+def run_rejects_nested_scopes(hook_mode: str):
+    torch_memory_saver.hook_mode = hook_mode
+    with torch_memory_saver.region(tag="outer"):
+        for nested in (lambda: torch_memory_saver.region(tag="inner"), torch_memory_saver.disable):
+            try:
+                with nested():
+                    pass
+            except (AssertionError, RuntimeError):
+                pass
+            else:
+                raise AssertionError("nested MemPool scope was accepted")
+
+
 if __name__ == "__main__":
     run(hook_mode=sys.argv[1])
