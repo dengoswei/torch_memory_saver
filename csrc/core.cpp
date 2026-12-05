@@ -286,6 +286,7 @@ cudaError_t TorchMemorySaver::resume(const std::string& tag) {
             }
         } else if (metadata.enable_disk_backup) {
             disk_backend_.onload(ptr, metadata.raw_size, metadata.disk);
+            disk_backend_.release(metadata.disk);
         }
 
 #ifdef TMS_DEBUG_LOG
