@@ -253,6 +253,7 @@ Lupine signal: TMS_TEST_LUPINE=1 in ARM64 validation containers only
 Lupine skip 1: test_cpu_backup_preload_backend_from_env
 Lupine skip 2: test_disk_backup, including both hook-mode parameters
 Lupine skip 3: test_disk_backup_direct, including both hook-mode parameters
+Lupine skip 4: test_disk_backup_multi_instance_and_first_pause, including both hook-mode parameters
 CUDA major: matches the matrix cell
 CUDA availability: torch.cuda.is_available() is true
 GPU identity: NVIDIA GeForce RTX 4090 D

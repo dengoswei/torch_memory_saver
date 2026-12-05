@@ -237,6 +237,7 @@ class TestGpuValidationCommand:
             "test_cpu_backup_preload_backend_from_env",
             "test_disk_backup",
             "test_disk_backup_direct",
+            "test_disk_backup_multi_instance_and_first_pause",
         }
 
     def test_skip_gate_accepts_only_the_exact_node_and_reason_map(self) -> None:
