@@ -160,9 +160,20 @@ void tms_set_enable_disk_backup(bool enable_disk_backup) {
     thread_local_config.set_enable_disk_backup(enable_disk_backup);
 }
 
+bool tms_is_disk_backup_configured() {
+    return TorchMemorySaver::instance().is_disk_backup_configured();
+}
+
+const char* tms_set_disk_backup_dir_checked(const char* dir) {
+    if (dir == nullptr) {
+        return "disk backup dir should not be null";
+    }
+    return TorchMemorySaver::instance().set_disk_backup_dir(std::string(dir));
+}
+
 void tms_set_disk_backup_dir(const char* dir) {
-    SIMPLE_CHECK(dir != nullptr, "disk backup dir should not be null");
-    TorchMemorySaver::instance().set_disk_backup_dir(std::string(dir));
+    const char* err = tms_set_disk_backup_dir_checked(dir);
+    SIMPLE_CHECK(err == nullptr, err);
 }
 
 void set_memory_margin_bytes(uint64_t value) {

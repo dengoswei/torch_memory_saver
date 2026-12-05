@@ -110,6 +110,21 @@ The retention policy is consulted on resume. Setting it to `False` does not eage
 backups for active allocations; they are released by a later non-retaining
 resume, when the allocation is freed, or when the process exits.
 
+### Direct Disk Backup
+
+Pass `enable_disk_backup=True` (mutually exclusive with `enable_cpu_backup=True`) for Linux CUDA `O_DIRECT` disk offload:
+
+```python
+torch_memory_saver.set_disk_backup_dir("/mnt/nvme/tms_spill")
+
+with torch_memory_saver.region(tag="spill", enable_disk_backup=True):
+    tensor1 = torch.empty((1024, 1024), device="cuda")
+```
+
+- On Linux CUDA, `enable_disk_backup=True` strictly requires a non-`tmpfs`/`ramfs` filesystem supporting `O_DIRECT` (page-aligned `>= 4 KB` direct I/O; no buffered fallback on Linux CUDA). Configure a directory first via `set_disk_backup_dir(path)` or `TMS_DISK_BACKUP_DIR`; placement is process-wide immutable once configured.
+- Spill files use anonymous unlinked file descriptors (`O_DIRECT | O_CLOEXEC` on Linux CUDA; `O_CLOEXEC` buffered on ROCm 7.0+, MUSA, and MLU), holding one open FD per paused allocation (mind `RLIMIT_NOFILE`), released on `resume()`, and reclaimed once the last holder closes its copy (note plain `fork()` without `exec()` inherits open FDs).
+- On ROCm 7.0+, MUSA, and MLU, it uses buffered `pread`/`pwrite` with a pinned staging buffer (defaulting to `/tmp`, configurable via `set_disk_backup_dir()` / `TMS_DISK_BACKUP_DIR`); unsupported on XPU and ROCm `< 7.0`.
+
 ### CUDA Expandable Segments
 
 On CUDA with PyTorch's native allocator and runtime allocator-settings support, `PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True` (or `PYTORCH_ALLOC_CONF` on PyTorch >= 2.10) is suspended process-wide inside `region()` and `cuda_graph()` scopes and restored on exit while preserving other allocator settings. Avoid concurrent non-TMS CUDA allocations on other threads overlapping `region()`/`cuda_graph()` entry or exit; `TMS_INIT_ENABLE=1` still rejects `expandable_segments:True`.

@@ -25,6 +25,26 @@ _expandable_guard_depth = 0
 _expandable_was_enabled = False
 
 
+def _validate_disk_backup_dir_path(path: str) -> None:
+    prefix = os.sep if os.path.isabs(path) else ""
+    for part in path.split(os.sep):
+        if part in ("", "."):
+            continue
+        prefix = os.path.join(prefix, part)
+        if not os.path.lexists(prefix):
+            return
+        if not os.path.isdir(prefix):
+            raise RuntimeError("direct disk backup: disk backup directory must be a directory")
+
+
+def _validate_region_backup_flags(enable_cpu_backup: bool, enable_disk_backup: bool) -> None:
+    for name, val in (("enable_cpu_backup", enable_cpu_backup), ("enable_disk_backup", enable_disk_backup)):
+        if not isinstance(val, bool):
+            raise ValueError(f"{name} must be a bool, got {val!r}")
+    if enable_cpu_backup and enable_disk_backup:
+        raise ValueError("enable_cpu_backup and enable_disk_backup are mutually exclusive")
+
+
 class TorchMemorySaver:
     def __init__(self):
         self._impl_ctor_kwargs = {}
@@ -41,19 +61,21 @@ class TorchMemorySaver:
         """Context manager for memory saving with optional tag.
 
         enable_disk_backup spills paused memory to files instead of a CPU
-        buffer; mutually exclusive with enable_cpu_backup. The target directory is
-        process-global (TMS_DISK_BACKUP_DIR or set_disk_backup_dir()), not
-        region-scoped, and must be a real disk mount (not tmpfs).
+        buffer; mutually exclusive with enable_cpu_backup. On Linux CUDA this
+        routes through O_DIRECT disk offload (configure a directory first via
+        `set_disk_backup_dir()` or `TMS_DISK_BACKUP_DIR`; placement is
+        process-global and must be a real disk mount). On ROCm 7.0+, MUSA, and
+        MLU it uses buffered pread/pwrite with a pinned staging buffer and
+        defaults to `/tmp`. Unsupported on XPU and legacy ROCm < 7.0.
 
         cpu_backup_backend selects the host shadow when enable_cpu_backup is True:
         "pinned" (default; cudaMallocHost/hipHostMalloc/musaMallocHost) or "mmap"
         (reclaimable RSS on CUDA/MUSA/MLU). ROCm is pinned-only. XPU uses pageable
         malloc and does not take cpu_backup_backend.
         """
+        _validate_region_backup_flags(enable_cpu_backup, enable_disk_backup)
         self._validate_cpu_backup_backend(enable_cpu_backup, cpu_backup_backend)
         self._ensure_initialized()
-        assert not (enable_cpu_backup and enable_disk_backup), \
-            "enable_cpu_backup and enable_disk_backup are mutually exclusive"
         with self._impl.region(
             tag=tag,
             enable_cpu_backup=enable_cpu_backup,
@@ -153,11 +175,20 @@ class TorchMemorySaver:
         self._ensure_initialized()
         return self._impl.get_cpu_backup(x, zero_copy=zero_copy)
 
-    def set_disk_backup_dir(self, path: str):
-        """Set the directory for disk backup files (created if needed)."""
+    def set_disk_backup_dir(self, path: str) -> None:
+        """Set the directory placement for disk backup."""
+        if not isinstance(path, str) or not path or "\x00" in path:
+            raise ValueError("path must be a nonempty string without NUL")
+        _validate_disk_backup_dir_path(path)
         self._ensure_initialized()
-        os.makedirs(path, exist_ok=True)
-        self._impl._binary_wrapper.cdll.tms_set_disk_backup_dir(path.encode("utf-8"))
+        cdll = self._impl._binary_wrapper.cdll
+        if not hasattr(cdll, "tms_set_disk_backup_dir_checked"):
+            raise NotImplementedError(
+                "Loaded preload binary does not support direct disk backup; update LD_PRELOAD."
+            )
+        error = cdll.tms_set_disk_backup_dir_checked(path.encode("utf-8"))
+        if error is not None:
+            raise RuntimeError(error.decode("utf-8", errors="replace"))
 
     def _validate_cpu_backup_backend(
         self,
@@ -237,6 +268,17 @@ class _TorchMemorySaverImpl:
     def _musa_region_depth(self, depth: int) -> None:
         self._musa_region_depth_local.value = depth
 
+    def _check_disk_capabilities(self) -> None:
+        if self._is_xpu:
+            raise NotImplementedError("TorchMemorySaver disk backup is not supported on Intel XPU.")
+        hip_version = getattr(torch.version, "hip", None)
+        if hip_version:
+            match = re.match(r"\s*(\d+)", str(hip_version))
+            if match is None or int(match.group(1)) < 7:
+                raise NotImplementedError(
+                    "TorchMemorySaver disk backup is not supported on ROCm < 7.0."
+                )
+
     @contextmanager
     def region(
         self,
@@ -247,11 +289,18 @@ class _TorchMemorySaverImpl:
     ):
         if is_mlu():
             _sanity_checks()
-        if self._is_xpu and enable_disk_backup:
-            raise NotImplementedError(
-                "TorchMemorySaver disk backup (enable_disk_backup=True) is not "
-                "supported on Intel XPU; use enable_cpu_backup=True instead."
-            )
+        cdll = self._binary_wrapper.cdll
+        if enable_disk_backup:
+            self._check_disk_capabilities()
+            if not hasattr(cdll, "tms_is_disk_backup_configured"):
+                raise NotImplementedError(
+                    "Loaded preload binary does not support direct disk backup; update LD_PRELOAD."
+                )
+            if not cdll.tms_is_disk_backup_configured():
+                raise RuntimeError(
+                    "configure disk backup first: call set_disk_backup_dir(path) "
+                    "or set TMS_DISK_BACKUP_DIR"
+                )
         # See https://github.com/fzyzcjy/torch_memory_saver/pull/20#issuecomment-3047099047
         # Key by device too: a MemPool is bound to its creation device, so a
         # multi-device process must not reuse one device's pool on another.
@@ -261,7 +310,7 @@ class _TorchMemorySaverImpl:
         if enable_cpu_backup:
             resolved_cpu_backup_backend = (
                 cpu_backup_backend
-                or self._binary_wrapper.cdll.tms_get_cpu_backup_backend().decode("utf-8")
+                or cdll.tms_get_cpu_backup_backend().decode("utf-8")
             )
         key = (
             tag,
