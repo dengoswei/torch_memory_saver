@@ -18,22 +18,6 @@ logger = logging.getLogger(__name__)
 
 _TAG_DEFAULT = "default"
 CpuBackupBackend = Literal["mmap", "pinned"]
-_pool_state = threading.local()
-
-
-@contextmanager
-def _non_nested_pool():
-    # PyTorch routes nested allocations to the outer pool, even across saver instances.
-    if not (torch.version.cuda or torch.version.hip) or is_mlu() or is_musa():
-        yield
-        return
-    if getattr(_pool_state, "active", False):
-        raise RuntimeError("region() and disable() cannot be nested")
-    _pool_state.active = True
-    try:
-        yield
-    finally:
-        _pool_state.active = False
 
 
 class TorchMemorySaver:
@@ -65,7 +49,7 @@ class TorchMemorySaver:
         self._ensure_initialized()
         assert not (enable_cpu_backup and enable_disk_backup), \
             "enable_cpu_backup and enable_disk_backup are mutually exclusive"
-        with _non_nested_pool(), self._impl.region(
+        with self._impl.region(
             tag=tag,
             enable_cpu_backup=enable_cpu_backup,
             enable_disk_backup=enable_disk_backup,
@@ -94,7 +78,7 @@ class TorchMemorySaver:
     @contextmanager
     def disable(self):
         self._ensure_initialized()
-        with _non_nested_pool(), self._impl.disable():
+        with self._impl.disable():
             yield
 
     def pause(self, tag: Optional[str] = None):

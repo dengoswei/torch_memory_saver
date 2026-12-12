@@ -129,8 +129,6 @@ torch_memory_saver.hook_mode = "torch"
 
 Instances with the same `hook_mode` share native state. Use distinct tags to pause independent components separately.
 
-On CUDA and ROCm, finish a `region()` or `disable()` scope before entering another on the same thread, even through a different saver instance.
-
 ### Example of RL with CUDA Graph
 
 Please refer to `rl_example.py` for details.

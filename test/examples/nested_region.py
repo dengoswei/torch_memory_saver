@@ -15,9 +15,8 @@ import logging
 import os
 import sys
 
-import pytest
 import torch
-from torch_memory_saver import TorchMemorySaver, torch_memory_saver
+from torch_memory_saver import torch_memory_saver
 from torch_memory_saver.testing_utils import get_and_print_gpu_memory, get_device
 
 
@@ -35,11 +34,6 @@ def run(hook_mode: str):
     # Helper to read C-level config state
     torch_memory_saver._ensure_initialized()
     cdll = torch_memory_saver._impl._binary_wrapper.cdll
-
-    if torch.version.cuda or torch.version.hip:
-        with torch_memory_saver.disable():
-            with pytest.raises(RuntimeError, match="cannot be nested"), torch_memory_saver.region():
-                pass
 
     # --- Verify initial state in preload mode ---
     assert cdll.tms_get_interesting_region()
@@ -118,18 +112,6 @@ def run(hook_mode: str):
     print("✓ Post-region allocations correctly use default tag with cpu_backup=True")
 
     print("\n🎉 All nested region tests passed!")
-
-
-def run_rejects_nested_scopes(hook_mode: str):
-    torch_memory_saver.hook_mode = hook_mode
-    other = TorchMemorySaver()
-    other.hook_mode = hook_mode
-    with torch_memory_saver.region(tag="outer"):
-        for nested in (torch_memory_saver.region, torch_memory_saver.disable, other.region, other.disable):
-            with pytest.raises(RuntimeError, match="cannot be nested"), nested():
-                pass
-    with other.region():
-        pass
 
 
 if __name__ == "__main__":
