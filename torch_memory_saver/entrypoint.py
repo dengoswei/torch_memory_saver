@@ -475,7 +475,8 @@ class _ExpandableSegmentsSuppressor:
 
     def __init__(self):
         self._lock = threading.Lock()
-        self._depth = 0
+        # Allocator settings are process-wide. Restore them only after the last thread leaves its scope.
+        self._active_scopes = 0
         self._restore_conf = None
 
     @contextmanager
@@ -485,15 +486,15 @@ class _ExpandableSegmentsSuppressor:
             yield
             return
         with self._lock:
-            if self._depth == 0:
+            if self._active_scopes == 0:
                 self._suppress(setter)
-            self._depth += 1
+            self._active_scopes += 1
         try:
             yield
         finally:
             with self._lock:
-                self._depth -= 1
-                if self._depth == 0:
+                self._active_scopes -= 1
+                if self._active_scopes == 0:
                     self._restore(setter)
 
     def _suppress(self, setter):
