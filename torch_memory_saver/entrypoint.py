@@ -475,7 +475,10 @@ class _ExpandableSegmentsSuppressor:
 
     def __init__(self):
         self._lock = threading.Lock()
-        # Allocator settings are process-wide. Restore them only after the last thread leaves its scope.
+        # Allocator settings are process-wide. Other threads also see
+        # expandable_segments disabled while a TMS scope is active.
+        # Concurrent changes to allocator settings are unsupported.
+        # Restore settings only after the last thread leaves its scope.
         self._active_scopes = 0
         self._restore_conf = None
 
