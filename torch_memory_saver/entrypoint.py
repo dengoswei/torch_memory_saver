@@ -18,6 +18,22 @@ logger = logging.getLogger(__name__)
 
 _TAG_DEFAULT = "default"
 CpuBackupBackend = Literal["mmap", "pinned"]
+_pool_state = threading.local()
+
+
+@contextmanager
+def _non_nested_pool():
+    # PyTorch routes nested allocations to the outer pool, even across saver instances.
+    if not (torch.version.cuda or torch.version.hip) or is_mlu() or is_musa():
+        yield
+        return
+    if getattr(_pool_state, "active", False):
+        raise RuntimeError("region() and disable() cannot be nested")
+    _pool_state.active = True
+    try:
+        yield
+    finally:
+        _pool_state.active = False
 
 
 class TorchMemorySaver:
@@ -49,7 +65,7 @@ class TorchMemorySaver:
         self._ensure_initialized()
         assert not (enable_cpu_backup and enable_disk_backup), \
             "enable_cpu_backup and enable_disk_backup are mutually exclusive"
-        with self._impl.region(
+        with _non_nested_pool(), self._impl.region(
             tag=tag,
             enable_cpu_backup=enable_cpu_backup,
             enable_disk_backup=enable_disk_backup,
@@ -78,7 +94,7 @@ class TorchMemorySaver:
     @contextmanager
     def disable(self):
         self._ensure_initialized()
-        with self._impl.disable():
+        with _non_nested_pool(), self._impl.disable():
             yield
 
     def pause(self, tag: Optional[str] = None):
@@ -194,11 +210,13 @@ class _TorchMemorySaverImpl:
         self._mem_pools = defaultdict(
             lambda: self._device_module.MemPool(allocator=self._hook_util.get_allocator())
         )
-        self._region_depth_local = threading.local()
         if self._is_musa:
+            import threading
+
             # MusaMemPool.use() temporarily replaces the process-global
             # empty_cache, so overlapping disable() scopes are unsupported.
             self._musa_disable_lock = threading.Lock()
+            self._musa_region_depth_local = threading.local()
 
         _sanity_checks(init_enabled=_get_bool_env_var("TMS_INIT_ENABLE"))
         if torch.version.hip or self._is_xpu:
@@ -207,13 +225,13 @@ class _TorchMemorySaverImpl:
             atexit.register(self._mem_pools.clear)
 
     @property
-    def _region_depth(self) -> int:
-        """region() nesting depth on the calling thread."""
-        return getattr(self._region_depth_local, "value", 0)
+    def _musa_region_depth(self) -> int:
+        """region() nesting depth on the calling thread (MUSA only)."""
+        return getattr(self._musa_region_depth_local, "value", 0)
 
-    @_region_depth.setter
-    def _region_depth(self, depth: int) -> None:
-        self._region_depth_local.value = depth
+    @_musa_region_depth.setter
+    def _musa_region_depth(self, depth: int) -> None:
+        self._musa_region_depth_local.value = depth
 
     @contextmanager
     def region(
@@ -223,9 +241,6 @@ class _TorchMemorySaverImpl:
         enable_disk_backup: bool,
         cpu_backup_backend: Optional[CpuBackupBackend],
     ):
-        # Nested MemPool scopes are unsupported: allocations would route to the outer pool,
-        # and ~MemPool() aborts if another pool is still active.
-        assert self._region_depth == 0, "region() cannot be nested inside another region()"
         if is_mlu():
             _sanity_checks()
         if self._is_xpu and enable_disk_backup:
@@ -312,13 +327,16 @@ class _TorchMemorySaverImpl:
             enable_disk_backup=enable_disk_backup,
         )
 
-        # Track nesting so region() and disable() reject a region-enclosed scope.
-        region_depth = self._region_depth
+        if self._is_musa:
+            # Track nesting on MUSA so disable() rejects a region-enclosed scope instead of nesting two MemPool scopes.
+            musa_region_depth = self._musa_region_depth
         try:
-            self._region_depth = region_depth + 1
+            if self._is_musa:
+                self._musa_region_depth = musa_region_depth + 1
             yield
         finally:
-            self._region_depth = region_depth
+            if self._is_musa:
+                self._musa_region_depth = musa_region_depth
             assert cdll.tms_get_interesting_region()
             assert cdll.tms_get_enable_cpu_backup() == enable_cpu_backup
             assert (
@@ -349,7 +367,6 @@ class _TorchMemorySaverImpl:
 
         assert dispose_mem_pool_after_use, "Only dispose_mem_pool_after_use=true is supported now"
         assert self._binary_wrapper.cdll.tms_get_interesting_region(), "disable() should be called only when tms is active"
-        assert self._region_depth == 0, "disable() cannot be used inside a region()"
 
         self._binary_wrapper.cdll.tms_set_interesting_region(False)
         try:
@@ -368,7 +385,7 @@ class _TorchMemorySaverImpl:
         MusaMemPool.use() temporarily replaces the process-global empty_cache."""
         from .musa_pool import MusaMemPool
 
-        if self._region_depth > 0:
+        if self._musa_region_depth > 0:
             raise RuntimeError(
                 "TorchMemorySaver.disable() cannot be used inside a region() on MUSA: "
                 "the two MemPool scopes cannot be nested"

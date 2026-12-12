@@ -9,7 +9,7 @@ import traceback
 import torch
 from torch.torch_version import TorchVersion
 import torch_memory_saver
-from torch_memory_saver.testing_utils import get_device_module, is_musa, is_xpu
+from torch_memory_saver.testing_utils import get_device_module, is_mlu, is_musa, is_xpu
 from torch_memory_saver.utils import change_env
 
 from examples import (
@@ -256,7 +256,7 @@ def test_nested_region():
         _test_core(nested_region.run, hook_mode="preload")
 
 
-@_skip_on_xpu
+@pytest.mark.skipif(not (_IS_CUDA or torch.version.hip) or is_mlu() or _IS_MUSA, reason="CUDA/ROCm MemPool routing")
 @pytest.mark.parametrize("hook_mode", _HOOK_MODES)
 def test_nested_region_rejects_nested_scopes(hook_mode):
     _test_core(nested_region.run_rejects_nested_scopes, hook_mode=hook_mode)
