@@ -133,7 +133,7 @@ int DiskBackend::create_slot_file_(size_t size) {
     buf.push_back('\0');
     int fd = mkostemp(buf.data(), TMS_DIRECT_DISK_IO ? (O_CLOEXEC | O_DIRECT) : O_CLOEXEC);
     SIMPLE_CHECK(fd >= 0, "failed to create disk backup file under " << dir_ << ": " << strerror(errno));
-    unlink(buf.data());
+    SIMPLE_CHECK(unlink(buf.data()) == 0, "failed to unlink disk backup file: " << strerror(errno));
 
     int fret = posix_fallocate(fd, 0, (off_t) size);
     if (fret != 0) {
