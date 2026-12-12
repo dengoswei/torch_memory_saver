@@ -279,7 +279,7 @@ class _TorchMemorySaverImpl:
             pool = self._mem_pools[key]
             tracking = nullcontext()
         with _suspend_cuda_expandable_segments():
-            with _active_pools.use(self._device_module, device, pool, temporary=first_pause_only), tracking:
+            with _use_mem_pool(self._device_module, device, pool, temporary=first_pause_only), tracking:
                 del pool
                 with self._with_region_config(
                     tag=tag,
@@ -391,7 +391,7 @@ class _TorchMemorySaverImpl:
             # We can either reuse the pool or delete it immediately, and we implement the latter currently since Slime uses it.
             # About why we need a pool: https://github.com/fzyzcjy/torch_memory_saver/pull/20#issuecomment-3047099047
             pool = self._device_module.MemPool()
-            with _active_pools.use(self._device_module, self._current_device(), pool, temporary=True):
+            with _use_mem_pool(self._device_module, self._current_device(), pool, temporary=True):
                 del pool
                 yield
         finally:
@@ -561,38 +561,35 @@ class _ExpandableSegmentsSuppressor:
 _suspend_cuda_expandable_segments = _ExpandableSegmentsSuppressor()
 
 
-class _ActivePools:
-    """Counts active TMS MemPool scopes per device across threads.
-
-    MemPool::~MemPool() asserts that no pool is active on its device in any thread, so a temporary
-    pool whose scope ends while another thread is still inside one is kept until the device is idle.
-    """
-
+class _DevicePools:
     def __init__(self):
-        self._lock = threading.Lock()
-        self._counts = defaultdict(int)
-        self._kept = defaultdict(list)
-
-    @contextmanager
-    def use(self, device_module, device: int, pool, temporary: bool):
-        # Count before activating so no other thread drops a pool while this one is active.
-        with self._lock:
-            self._counts[device] += 1
-        try:
-            with device_module.use_mem_pool(pool):
-                yield
-        finally:
-            with self._lock:
-                self._counts[device] -= 1
-                if temporary and self._counts[device]:
-                    self._kept[device].append(pool)
-                del pool
-                if not self._counts[device]:
-                    del self._counts[device]
-                    self._kept.pop(device, None)
+        self.active_scopes = 0
+        self.pending_release = []
 
 
-_active_pools = _ActivePools()
+_pool_lock = threading.Lock()
+_pools_by_device = defaultdict(_DevicePools)
+
+
+@contextmanager
+def _use_mem_pool(device_module, device: int, pool, temporary: bool):
+    # Destroying a temporary pool can trigger a PyTorch assertion while another
+    # thread is using a pool on the same device. Count scopes before activation.
+    with _pool_lock:
+        pools = _pools_by_device[device]
+        pools.active_scopes += 1
+    try:
+        with device_module.use_mem_pool(pool):
+            yield
+    finally:
+        with _pool_lock:
+            pools.active_scopes -= 1
+            if not pools.active_scopes:
+                pools.pending_release.clear()
+            elif temporary:
+                pools.pending_release.append(pool)
+            # Drop our reference before another thread can enter.
+            del pool
 
 
 class _FirstPauseRegions:
