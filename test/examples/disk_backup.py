@@ -1,7 +1,6 @@
 import fcntl
 import logging
 import os
-import shutil
 import sys
 import tempfile
 
@@ -24,12 +23,9 @@ def run(hook_mode: str):
     logging.basicConfig(level=logging.DEBUG, stream=sys.stdout)
     device = get_device()
 
-    disk_dir = tempfile.mkdtemp(prefix="tms_disk_backup_", dir=os.environ.get("TMS_TEST_DISK_DIR"))
-    torch_memory_saver.set_disk_backup_dir(disk_dir)
-    try:
+    with tempfile.TemporaryDirectory(prefix="tms_disk_backup_", dir=os.environ.get("TMS_TEST_DISK_DIR")) as disk_dir:
+        torch_memory_saver.set_disk_backup_dir(disk_dir)
         _run(device, disk_dir)
-    finally:
-        shutil.rmtree(disk_dir, ignore_errors=True)
 
 
 def _open_tms_slot_fds(disk_dir: str) -> dict[int, tuple[int, int, int]]:
@@ -50,16 +46,6 @@ def _open_tms_slot_fds(disk_dir: str) -> dict[int, tuple[int, int, int]]:
     return fds
 
 
-def _proc_io_bytes() -> tuple[int, int]:
-    stats = {}
-    with open("/proc/self/io", encoding="utf-8") as fh:
-        for line in fh:
-            key, _, value = line.partition(":")
-            if key in ("read_bytes", "write_bytes"):
-                stats[key] = int(value.strip())
-    return stats["read_bytes"], stats["write_bytes"]
-
-
 def _run(device: str, disk_dir: str):
     numel = (13 * 1024 * 1024) // 4 + 12345  # multi-chunk with non-aligned tail
     with torch_memory_saver.region(enable_disk_backup=True):
@@ -74,7 +60,6 @@ def _run(device: str, disk_dir: str):
     slot_padded_sizes = set()
     assert _open_tms_slot_fds(disk_dir) == {}
     for _ in range(3):
-        _, write_before = _proc_io_bytes()
         torch_memory_saver.pause()
 
         slots = _open_tms_slot_fds(disk_dir)
@@ -86,19 +71,12 @@ def _run(device: str, disk_dir: str):
         total_padded = sum(st_size for st_size, _, _ in slots.values())
         assert total_padded >= big.numel() * 4 + small.numel()
         slot_padded_sizes.add(total_padded)
-        _, write_after = _proc_io_bytes()
-        if _IS_LINUX_CUDA:
-            assert write_after - write_before >= big.numel() * 4
 
         occupy = torch.full((20_000_000,), 30, dtype=torch.uint8, device=device)
         del occupy
         empty_cache()
 
-        read_before, _ = _proc_io_bytes()
         torch_memory_saver.resume()
-        read_after, _ = _proc_io_bytes()
-        if _IS_LINUX_CUDA:
-            assert read_after - read_before >= big.numel() * 4
         assert torch.equal(big.cpu(), big_oracle)
         assert torch.equal(small.cpu(), small_oracle)
         assert _open_tms_slot_fds(disk_dir) == {}

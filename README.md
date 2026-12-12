@@ -121,7 +121,9 @@ with torch_memory_saver.region(tag="spill", enable_disk_backup=True):
     tensor1 = torch.empty((1024, 1024), device="cuda")
 ```
 
-Linux CUDA writes with `O_DIRECT`, so the directory's filesystem must support it; ROCm 7.0+, MUSA and MLU use buffered I/O. Point the directory at a real disk: a `tmpfs` spill still lives in RAM. Each paused allocation keeps one open file descriptor until `resume()`. Unsupported on XPU and ROCm < 7.0.
+Linux CUDA requires a filesystem that supports `O_DIRECT`. ROCm 7.0+, MUSA and MLU use buffered I/O. XPU and ROCm < 7.0 do not support disk backup.
+
+Choose a real disk to limit RAM usage. Files on `tmpfs` still consume RAM. On every supported backend, each paused allocation holds one file descriptor until resume or free.
 
 ### CUDA Expandable Segments
 
