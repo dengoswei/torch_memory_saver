@@ -75,6 +75,11 @@ def run(hook_mode: str):
     assert float(a[0]) == 2.0, "device 0 tensor unusable after resume"
     assert float(b[0]) == 2.0, "device 1 tensor unusable after resume"
     assert mod.current_device() == d1
+    if torch.version.cuda:
+        with mod.device(d0):
+            result = torch.empty_like(a[:1])
+            torch.cuda._sleep(100_000_000)
+            result.copy_(a[:1])
     del a
     if _supports_implicit_pool_release():
         for k in [k for k in torch_memory_saver._impl._mem_pools if k[-1] == d0]:
@@ -82,6 +87,8 @@ def run(hook_mode: str):
     mod.empty_cache()
     gc.collect()
     if _supports_implicit_pool_release():
+        if torch.version.cuda:
+            assert result.item() == 2.0
         free0 = used_gib(d0)
         assert (resume0 - free0) > _FREED_GIB, "device 0 not freed after MemPool disposal"
     assert mod.current_device() == d1

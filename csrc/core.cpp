@@ -146,7 +146,10 @@ cudaError_t TorchMemorySaver::free(void *ptr) {
         allocation_metadata_.erase(ptr);
     }
 
-    CUDA_ERROR_CHECK(cudaDeviceSynchronize());
+    {
+        ScopedCudaDevice dev_guard(metadata.device);
+        CUDA_ERROR_CHECK(cudaDeviceSynchronize());
+    }
 
     if (AllocationState::ACTIVE == metadata.state) {
         CURESULT_CHECK(cuMemUnmap((CUdeviceptr) ptr, metadata.allocation_size));
