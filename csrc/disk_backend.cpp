@@ -128,7 +128,7 @@ int DiskBackend::create_slot_file_(size_t size) {
 
     // mkostemp: atomic unique O_RDWR|O_CREAT|O_EXCL create, mode 0600. Unlinked at once, so the
     // file lives only as long as the fd and a crashed process leaves nothing behind.
-    std::string tmpl = dir_ + "/.tms_slot_XXXXXX";
+    std::string tmpl = dir_ + "/tms_XXXXXX";
     std::vector<char> buf(tmpl.begin(), tmpl.end());
     buf.push_back('\0');
     int fd = mkostemp(buf.data(), TMS_DIRECT_DISK_IO ? (O_CLOEXEC | O_DIRECT) : O_CLOEXEC);
