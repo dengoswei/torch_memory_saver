@@ -29,7 +29,7 @@ def run(hook_mode: str):
 
 
 def _open_tms_slot_fds(disk_dir: str) -> dict[int, tuple[int, int, int]]:
-    prefix = os.path.realpath(disk_dir) + "/.tms_slot_"
+    prefix = os.path.realpath(disk_dir) + "/tms_"
     fds = {}
     for entry in os.listdir("/proc/self/fd"):
         try:
