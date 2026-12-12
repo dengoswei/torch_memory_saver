@@ -211,8 +211,6 @@ class _TorchMemorySaverImpl:
             lambda: self._device_module.MemPool(allocator=self._hook_util.get_allocator())
         )
         if self._is_musa:
-            import threading
-
             # MusaMemPool.use() temporarily replaces the process-global
             # empty_cache, so overlapping disable() scopes are unsupported.
             self._musa_disable_lock = threading.Lock()

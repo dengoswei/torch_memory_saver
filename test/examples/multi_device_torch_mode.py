@@ -26,14 +26,6 @@ _ALLOC_BYTES = 256 * 1024 * 1024 * 4  # 256M float32 = 1 GiB
 _FREED_GIB = 0.8  # expected drop/restore, with slack for alignment/noise
 
 
-def _supports_implicit_pool_release() -> bool:
-    if not is_musa():
-        return True
-    from torch_memory_saver.musa_pool import _NEEDS_EXPLICIT_RELEASE
-
-    return not _NEEDS_EXPLICIT_RELEASE
-
-
 def run(hook_mode: str):
     assert hook_mode == "torch", "multi-device torch-mode test requires hook_mode='torch'"
 
@@ -81,12 +73,17 @@ def run(hook_mode: str):
             torch.cuda._sleep(100_000_000)
             result.copy_(a[:1])
     del a
-    if _supports_implicit_pool_release():
+    implicit_release = True
+    if is_musa():
+        from torch_memory_saver.musa_pool import _NEEDS_EXPLICIT_RELEASE
+
+        implicit_release = not _NEEDS_EXPLICIT_RELEASE
+    if implicit_release:
         for k in [k for k in torch_memory_saver._impl._mem_pools if k[-1] == d0]:
             del torch_memory_saver._impl._mem_pools[k]
     mod.empty_cache()
     gc.collect()
-    if _supports_implicit_pool_release():
+    if implicit_release:
         if torch.version.cuda:
             assert result.item() == 2.0
         free0 = used_gib(d0)
