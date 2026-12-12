@@ -24,7 +24,7 @@ struct DiskBackupSlot {
 };
 
 // Spills paused GPU allocations to per-allocation files, streaming through one
-// shared pinned staging buffer. dir_ must be a real disk mount, not tmpfs.
+// shared pinned staging buffer. Use a real disk mount to bound host memory.
 class TMS_HIDDEN DiskBackend {
 public:
     DiskBackend(std::string dir, size_t chunk_bytes);
