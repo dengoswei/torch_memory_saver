@@ -126,8 +126,8 @@ int DiskBackend::create_slot_file_(size_t size) {
     std::error_code ec;
     std::filesystem::create_directories(dir_, ec);
 
-    // mkostemp: atomic unique O_RDWR|O_CREAT|O_EXCL create, mode 0600. Unlinked at once, so the
-    // file lives only as long as the fd and a crashed process leaves nothing behind.
+    // mkostemp: atomic unique O_RDWR|O_CREAT|O_EXCL create, mode 0600. Unlinked at once so the file
+    // lives only while open fds remain (avoid fork() without exec() while paused).
     std::string tmpl = dir_ + "/tms_XXXXXX";
     std::vector<char> buf(tmpl.begin(), tmpl.end());
     buf.push_back('\0');
