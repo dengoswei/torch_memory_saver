@@ -110,6 +110,21 @@ The retention policy is consulted on resume. Setting it to `False` does not eage
 backups for active allocations; they are released by a later non-retaining
 resume, when the allocation is freed, or when the process exits.
 
+### Disk Backup
+
+Pass `enable_disk_backup=True` (mutually exclusive with `enable_cpu_backup=True`) to spill paused memory to disk:
+
+```python
+torch_memory_saver.set_disk_backup_dir("/mnt/nvme/tms_spill")  # or TMS_DISK_BACKUP_DIR; defaults to /tmp
+
+with torch_memory_saver.region(tag="spill", enable_disk_backup=True):
+    tensor1 = torch.empty((1024, 1024), device="cuda")
+```
+
+Linux CUDA requires a filesystem that supports `O_DIRECT` and fails fast rather than falling back to buffered I/O. Without `O_DIRECT`, buffered disk writes go through the kernel page cache, giving neither better performance nor reliable host-memory savings over `enable_cpu_backup=True`. If spill fails on the default `/tmp` or another unsupported mount, point `TMS_DISK_BACKUP_DIR` or `set_disk_backup_dir()` at a local `O_DIRECT`-capable disk; if none is available, disable disk backup and use `enable_cpu_backup=True` instead. ROCm 7.0+, MUSA and MLU use buffered I/O. XPU and ROCm < 7.0 do not support disk backup.
+
+Choose a real disk to limit RAM usage. Files on `tmpfs` still consume RAM. On every supported backend, each paused allocation holds one file descriptor until resume or free (avoid `fork()` without `exec()` while paused, or child processes will keep unlinked backup files alive).
+
 ### CUDA Expandable Segments
 
 With PyTorch's native CUDA allocator, `expandable_segments:True` is turned off process-wide while any `region()` or `cuda_graph()` is active and restored afterwards together with the other allocator settings in effect on entry. Avoid concurrent CUDA allocations or allocator-setting changes on other threads while entering or leaving a scope, as PyTorch's runtime settings update is not synchronized against concurrent allocations. `TMS_INIT_ENABLE=1` still rejects `expandable_segments:True`.

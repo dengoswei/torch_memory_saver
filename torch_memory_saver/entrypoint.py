@@ -38,7 +38,7 @@ class TorchMemorySaver:
         enable_disk_backup spills paused memory to files instead of a CPU
         buffer; mutually exclusive with enable_cpu_backup. The target directory is
         process-global (TMS_DISK_BACKUP_DIR or set_disk_backup_dir()), not
-        region-scoped, and must be a real disk mount (not tmpfs).
+        region-scoped. It defaults to /tmp. Use a real disk to bound host memory.
 
         cpu_backup_backend selects the host shadow when enable_cpu_backup is True:
         "pinned" (default; cudaMallocHost/hipHostMalloc/musaMallocHost) or "mmap"
@@ -230,6 +230,8 @@ class _TorchMemorySaverImpl:
                 "TorchMemorySaver disk backup (enable_disk_backup=True) is not "
                 "supported on Intel XPU; use enable_cpu_backup=True instead."
             )
+        if enable_disk_backup and torch.version.hip and int(torch.version.hip.split(".")[0]) < 7:
+            raise NotImplementedError("TorchMemorySaver disk backup is not supported on ROCm < 7.0.")
         # See https://github.com/fzyzcjy/torch_memory_saver/pull/20#issuecomment-3047099047
         # Key by device too: a MemPool is bound to its creation device, so a
         # multi-device process must not reuse one device's pool on another.

@@ -320,8 +320,11 @@ cudaError_t TorchMemorySaver::resume(const std::string& tag) {
                 cpu_backuper::release(metadata.cpu_backup);
             }
         } else if (metadata.enable_disk_backup) {
-            ScopedCudaDevice dev_guard(metadata.device);
-            disk_backend_.onload(ptr, metadata.raw_size, metadata.disk);
+            {
+                ScopedCudaDevice dev_guard(metadata.device);
+                disk_backend_.onload(ptr, metadata.raw_size, metadata.disk);
+            }
+            disk_backend_.release(metadata.disk);
         }
 
 #ifdef TMS_DEBUG_LOG
