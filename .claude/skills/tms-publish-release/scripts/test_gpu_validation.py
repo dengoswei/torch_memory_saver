@@ -139,7 +139,8 @@ class TestGpuValidationCommand:
                 "docker.io/pytorch/pytorch:2.6.0-cuda12.4-cudnn9-runtime",
                 "x86_64",
                 "12",
-                gpu_validation._EXPECTED_SINGLE_GPU_SKIPS,
+                gpu_validation._EXPECTED_SINGLE_GPU_SKIPS
+                + gpu_validation._EXPECTED_PT26_FIRST_PAUSE_SKIPS,
                 None,
                 (),
             ),

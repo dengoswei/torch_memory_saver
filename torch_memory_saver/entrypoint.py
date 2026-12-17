@@ -241,6 +241,26 @@ class _TorchMemorySaverImpl:
     def _musa_region_depth(self, depth: int) -> None:
         self._musa_region_depth_local.value = depth
 
+    def _validate_region_capabilities(
+        self, enable_disk_backup: bool, first_pause_only: bool
+    ) -> None:
+        if enable_disk_backup:
+            if self._is_xpu:
+                raise NotImplementedError(
+                    "TorchMemorySaver disk backup (enable_disk_backup=True) is not "
+                    "supported on Intel XPU; use enable_cpu_backup=True instead."
+                )
+            if torch.version.hip and int(torch.version.hip.split(".")[0]) < 7:
+                raise NotImplementedError("TorchMemorySaver disk backup is not supported on ROCm < 7.0.")
+        if first_pause_only:
+            if not self._binary_wrapper.cdll.tms_supports_first_pause_only():
+                raise NotImplementedError("backup_policy='first_pause' is not supported on this backend.")
+            # PyTorch < 2.8 uses device-wide use_mem_pool routing (so another thread's active pool
+            # can capture allocations and bypass first_pause's fresh pool) and resolves a MemPool
+            # block's deleter from the active pool context on free (pytorch/pytorch#146431).
+            if TorchVersion(torch.__version__) < (2, 8, 0):
+                raise NotImplementedError("backup_policy='first_pause' requires PyTorch >= 2.8.0.")
+
     @contextmanager
     def region(
         self,
@@ -252,21 +272,9 @@ class _TorchMemorySaverImpl:
     ):
         if is_mlu():
             _sanity_checks()
-        if self._is_xpu and enable_disk_backup:
-            raise NotImplementedError(
-                "TorchMemorySaver disk backup (enable_disk_backup=True) is not "
-                "supported on Intel XPU; use enable_cpu_backup=True instead."
-            )
-        if enable_disk_backup and torch.version.hip and int(torch.version.hip.split(".")[0]) < 7:
-            raise NotImplementedError("TorchMemorySaver disk backup is not supported on ROCm < 7.0.")
+        self._validate_region_capabilities(enable_disk_backup, first_pause_only)
         device = self._current_device()
         if first_pause_only:
-            if not self._binary_wrapper.cdll.tms_supports_first_pause_only():
-                raise NotImplementedError("backup_policy='first_pause' is not supported on this backend.")
-            # PyTorch < 2.8 picks a MemPool block's deleter from the active pool context, so freeing a tensor
-            # after its pool is gone would call plain cudaFree (pytorch/pytorch#146431).
-            if self._hook_mode == "torch" and TorchVersion(torch.__version__) < (2, 8, 0):
-                raise NotImplementedError("backup_policy='first_pause' with hook_mode='torch' requires PyTorch >= 2.8.0.")
             # A cached pool could reuse blocks whose first backup belongs to an older tensor.
             pool = self._device_module.MemPool(allocator=self._hook_util.get_allocator())
             tracking = _first_pause_regions.track(self._hook_mode, tag)

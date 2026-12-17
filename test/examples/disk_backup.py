@@ -9,7 +9,7 @@ import tempfile
 import torch
 
 from torch_memory_saver import TorchMemorySaver, torch_memory_saver
-from torch_memory_saver.testing_utils import empty_cache, get_device, is_mlu, is_musa
+from torch_memory_saver.testing_utils import empty_cache, get_device, get_device_module, is_mlu, is_musa
 
 _IS_LINUX_CUDA = (
     sys.platform == "linux"
@@ -146,7 +146,7 @@ def run_multi_instance_and_first_pause(hook_mode: str):
     torch_memory_saver.hook_mode = hook_mode
     logging.basicConfig(level=logging.DEBUG, stream=sys.stdout)
     device = get_device()
-    mod = torch.get_device_module()
+    mod = get_device_module()
 
     with tempfile.TemporaryDirectory(prefix="tms_disk_a_", dir=os.environ.get("TMS_TEST_DISK_DIR")) as disk_dir:
         torch_memory_saver.set_disk_backup_dir(disk_dir)
