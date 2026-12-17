@@ -284,3 +284,9 @@ _ = tms.retain_cpu_backup
         check=True,
         timeout=60,
     )
+
+
+def test_cpu_backup_backend_validation():
+    with pytest.raises(ValueError, match="cpu_backup_backend"):
+        with TorchMemorySaver().region(enable_cpu_backup=True, cpu_backup_backend="invalid"):
+            pass

@@ -36,8 +36,14 @@ def run(hook_mode: str):
 
     checker.check_and_update("alloc dev1_b", min_delta=(-_NOISE_BYTES, 80_000_000))
 
+    # Bind the pool to device 0, then back up and restore with device 1 current.
+    with get_device_module().device(0), torch_memory_saver.region(enable_cpu_backup=True):
+        weights = torch.full((1024,), 10, dtype=torch.uint8, device=device)
+
     torch_memory_saver.pause()
+    assert torch.all(torch_memory_saver.get_cpu_backup(weights) == 10).item()
     torch_memory_saver.resume()
+    assert torch.all(weights == 10).item()
 
     checker.check_and_update("End", min_delta=(-_NOISE_BYTES, -_NOISE_BYTES))
 

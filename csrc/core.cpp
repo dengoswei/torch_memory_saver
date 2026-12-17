@@ -9,6 +9,33 @@
 #include <algorithm>
 #include <set>
 
+#if !TMS_ROCM_LEGACY_CHUNKED && !defined(USE_XPU)
+namespace {
+// cudaMemcpy on a cuMem mapping fails with invalid argument unless the mapping's device is current.
+class ScopedCudaDevice {
+public:
+    explicit ScopedCudaDevice(CUdevice device) {
+        CUDA_ERROR_CHECK(cudaGetDevice(&original_));
+        switched_ = original_ != static_cast<int>(device);
+        if (switched_) {
+            CUDA_ERROR_CHECK(cudaSetDevice(static_cast<int>(device)));
+        }
+    }
+    ~ScopedCudaDevice() {
+        if (switched_) {
+            CUDA_ERROR_CHECK(cudaSetDevice(original_));
+        }
+    }
+    ScopedCudaDevice(const ScopedCudaDevice&) = delete;
+    ScopedCudaDevice& operator=(const ScopedCudaDevice&) = delete;
+
+private:
+    int original_ = 0;
+    bool switched_ = false;
+};
+}  // namespace
+#endif
+
 TorchMemorySaver::TorchMemorySaver()
     : disk_backend_(compute_disk_backup_dir_from_env(), compute_disk_chunk_bytes_from_env()) {
 #if TMS_SUPPORTS_RETAIN_CPU_BACKUP
@@ -119,7 +146,10 @@ cudaError_t TorchMemorySaver::free(void *ptr) {
         allocation_metadata_.erase(ptr);
     }
 
-    CUDA_ERROR_CHECK(cudaDeviceSynchronize());
+    {
+        ScopedCudaDevice dev_guard(metadata.device);
+        CUDA_ERROR_CHECK(cudaDeviceSynchronize());
+    }
 
     if (AllocationState::ACTIVE == metadata.state) {
         CURESULT_CHECK(cuMemUnmap((CUdeviceptr) ptr, metadata.allocation_size));
@@ -208,8 +238,10 @@ cudaError_t TorchMemorySaver::pause(const std::string& tag) {
         }
 
         if (metadata.enable_cpu_backup) {
+            ScopedCudaDevice dev_guard(metadata.device);
             cpu_backuper::offload(ptr, metadata.raw_size, metadata.cpu_backup);
         } else if (metadata.enable_disk_backup) {
+            ScopedCudaDevice dev_guard(metadata.device);
             disk_backend_.offload(ptr, metadata.raw_size, metadata.disk);
         }
 
@@ -279,12 +311,16 @@ cudaError_t TorchMemorySaver::resume(const std::string& tag) {
 #endif
 
         if (metadata.enable_cpu_backup) {
-            cpu_backuper::onload(
-                ptr, metadata.raw_size, metadata.device, metadata.cpu_backup);
+            {
+                ScopedCudaDevice dev_guard(metadata.device);
+                cpu_backuper::onload(
+                    ptr, metadata.raw_size, metadata.device, metadata.cpu_backup);
+            }
             if (!retain_cpu_backup) {
                 cpu_backuper::release(metadata.cpu_backup);
             }
         } else if (metadata.enable_disk_backup) {
+            ScopedCudaDevice dev_guard(metadata.device);
             disk_backend_.onload(ptr, metadata.raw_size, metadata.disk);
         }
 

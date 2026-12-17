@@ -149,6 +149,10 @@ class TorchMemorySaver:
     ) -> None:
         if cpu_backup_backend is None:
             return
+        if cpu_backup_backend not in ("pinned", "mmap"):
+            raise ValueError(
+                f"cpu_backup_backend must be 'pinned', 'mmap', or None, got {cpu_backup_backend!r}"
+            )
         if not enable_cpu_backup:
             raise ValueError("cpu_backup_backend requires enable_cpu_backup=True")
         if is_xpu():
