@@ -1,3 +1,4 @@
+import ctypes
 import fcntl
 import logging
 import os
@@ -25,7 +26,7 @@ def run(hook_mode: str):
 
     with tempfile.TemporaryDirectory(prefix="tms_disk_backup_", dir=os.environ.get("TMS_TEST_DISK_DIR")) as disk_dir:
         torch_memory_saver.set_disk_backup_dir(disk_dir)
-        _run(device, disk_dir)
+        _run(device, disk_dir, hook_mode)
 
 
 def _open_tms_slot_fds(disk_dir: str) -> dict[int, tuple[int, int, int]]:
@@ -46,8 +47,8 @@ def _open_tms_slot_fds(disk_dir: str) -> dict[int, tuple[int, int, int]]:
     return fds
 
 
-def _run(device: str, disk_dir: str):
-    numel = (13 * 1024 * 1024) // 4 + 12345  # multi-chunk with non-aligned tail
+def _run(device: str, disk_dir: str, hook_mode: str):
+    numel = (13 * 1024 * 1024) // 4 + 12345  # spans multiple 1 MiB chunks
     with torch_memory_saver.region(enable_disk_backup=True):
         big = torch.randn((numel,), dtype=torch.float32, device=device)
         small = torch.full((7,), 10, dtype=torch.uint8, device=device)
@@ -103,3 +104,41 @@ def _run(device: str, disk_dir: str):
         del relocated, oracle
         empty_cache()
         torch_memory_saver.set_disk_backup_dir(disk_dir)
+
+    if hook_mode == "preload" and _IS_LINUX_CUDA:
+        # PyTorch's caching allocator rounds segments to >=2 MiB; call cudaMalloc directly
+        # to cover O_DIRECT tail padding for a sub-page-aligned raw_size.
+        api = ctypes.CDLL(None)
+        cuda_malloc = api.cudaMalloc
+        cuda_malloc.argtypes = [ctypes.POINTER(ctypes.c_void_p), ctypes.c_size_t]
+        cuda_malloc.restype = ctypes.c_int
+        cuda_memcpy = api.cudaMemcpy
+        cuda_memcpy.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_size_t, ctypes.c_int]
+        cuda_memcpy.restype = ctypes.c_int
+        cuda_free = api.cudaFree
+        cuda_free.argtypes = [ctypes.c_void_p]
+        cuda_free.restype = ctypes.c_int
+
+        raw_size = 6912
+        alignment = max(os.sysconf("SC_PAGE_SIZE"), 4096)
+        aligned_size = ((raw_size + alignment - 1) // alignment) * alignment
+        ptr = ctypes.c_void_p()
+        src = (ctypes.c_ubyte * raw_size)(*((i * 31) & 0xFF for i in range(raw_size)))
+        dst = (ctypes.c_ubyte * raw_size)()
+        with torch_memory_saver.region(tag="unaligned", enable_disk_backup=True):
+            assert cuda_malloc(ctypes.byref(ptr), raw_size) == 0
+        try:
+            assert cuda_memcpy(ptr, ctypes.cast(src, ctypes.c_void_p), raw_size, 1) == 0
+            torch_memory_saver.pause("unaligned")
+            slots = _open_tms_slot_fds(disk_dir)
+            assert [st_size for st_size, _, _ in slots.values()] == [aligned_size]
+            torch_memory_saver.resume("unaligned")
+            assert cuda_memcpy(ctypes.cast(dst, ctypes.c_void_p), ptr, raw_size, 2) == 0
+            assert bytes(dst) == bytes(src)
+            assert _open_tms_slot_fds(disk_dir) == {}
+        finally:
+            assert cuda_free(ptr) == 0
+
+
+if __name__ == "__main__":
+    run(hook_mode=sys.argv[1])

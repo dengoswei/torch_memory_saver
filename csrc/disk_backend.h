@@ -18,7 +18,8 @@
 #endif
 #endif
 
-// An anonymous (unlinked) file, so a crashed process leaves nothing behind.
+// An anonymous (unlinked) file; released when the fd is closed or the process exits
+// (avoid fork() without exec() while paused, or child processes retain the open fd).
 struct DiskBackupSlot {
     int fd = -1;
 };
