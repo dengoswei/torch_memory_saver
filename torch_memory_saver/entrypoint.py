@@ -191,8 +191,6 @@ class _TorchMemorySaverImpl:
             lambda: self._device_module.MemPool(allocator=self._hook_util.get_allocator())
         )
         if self._is_musa:
-            import threading
-
             # MusaMemPool.use() temporarily replaces the process-global
             # empty_cache, so overlapping disable() scopes are unsupported.
             self._musa_disable_lock = threading.Lock()
@@ -475,10 +473,9 @@ class _ExpandableSegmentsSuppressor:
 
     def __init__(self):
         self._lock = threading.Lock()
-        # Allocator settings are process-wide. Other threads also see
-        # expandable_segments disabled while a TMS scope is active.
-        # Concurrent changes to allocator settings are unsupported.
-        # Restore settings only after the last thread leaves its scope.
+        # Allocator settings are process-wide and not synchronized with concurrent
+        # CUDA allocations in PyTorch; callers must avoid concurrent allocations or
+        # allocator-setting changes across scope entry/exit.
         self._active_scopes = 0
         self._restore_conf = None
 

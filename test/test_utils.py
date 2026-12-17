@@ -248,57 +248,22 @@ if utils.is_musa():
         assert path.name == "torch_memory_saver_hook_mode_preload.abi3.so"
 
 
-def test_cuda_expandable_segments_real_allocator_api():
+def test_cuda_expandable_segments_init_and_async_backend():
     if entrypoint_mod._cuda_allocator_settings_setter() is None:
         pytest.skip("CUDA runtime allocator settings API unavailable")
 
     base_env = {**os.environ, "CUDA_VISIBLE_DEVICES": "", "PYTHONNOUSERSITE": "1"}
-    native_script = """
-import threading
-from concurrent.futures import ThreadPoolExecutor
-
+    init_reject_script = """
 import pytest
-import torch
-from torch_memory_saver.entrypoint import TorchMemorySaver, _suspend_cuda_expandable_segments
-
-settings = lambda: torch.cuda.memory._snapshot()["allocator_settings"]
-torch.cuda.memory._set_allocator_settings("garbage_collection_threshold:0.5")
-assert settings()["expandable_segments"] is True
-entered = threading.Event()
-release = threading.Event()
-
-def hold_scope():
-    with _suspend_cuda_expandable_segments():
-        entered.set()
-        assert release.wait(timeout=10)
-        assert settings()["expandable_segments"] is False
-
-with ThreadPoolExecutor(max_workers=1) as executor:
-    try:
-        with pytest.raises(RuntimeError, match="boom"), _suspend_cuda_expandable_segments():
-            assert settings()["expandable_segments"] is False
-            assert settings()["garbage_collection_threshold"] == 0.5
-            worker = executor.submit(hold_scope)
-            assert entered.wait(timeout=10)
-            raise RuntimeError("boom")
-        assert settings()["expandable_segments"] is False
-    finally:
-        release.set()
-    worker.result()
-assert settings()["expandable_segments"] is True
-assert settings()["garbage_collection_threshold"] == 0.5
+from torch_memory_saver import TorchMemorySaver
 
 tms = TorchMemorySaver()
 tms.hook_mode = "torch"
-try:
-    tms._ensure_initialized()
-except RuntimeError as exc:
-    assert "expandable_segments" in str(exc)
-else:
-    raise AssertionError("Expected TMS_INIT_ENABLE=1 to reject expandable_segments:True")
+with pytest.raises(RuntimeError, match="expandable_segments"):
+    _ = tms.retain_cpu_backup
 """
     subprocess.run(
-        [sys.executable, "-c", native_script],
+        [sys.executable, "-c", init_reject_script],
         env={**base_env, "PYTORCH_CUDA_ALLOC_CONF": "expandable_segments:True", "TMS_INIT_ENABLE": "1"},
         check=True,
         timeout=60,
@@ -306,11 +271,12 @@ else:
 
     async_script = """
 import torch
-from torch_memory_saver.entrypoint import _suspend_cuda_expandable_segments
+from torch_memory_saver import TorchMemorySaver
 
 assert torch.cuda.memory.get_allocator_backend() == "cudaMallocAsync"
-with _suspend_cuda_expandable_segments():
-    pass
+tms = TorchMemorySaver()
+tms.hook_mode = "torch"
+_ = tms.retain_cpu_backup
 """
     subprocess.run(
         [sys.executable, "-c", async_script],

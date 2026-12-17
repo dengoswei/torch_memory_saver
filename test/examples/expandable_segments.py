@@ -1,3 +1,4 @@
+import pytest
 import torch
 from torch_memory_saver import torch_memory_saver
 from torch_memory_saver.testing_utils import empty_cache
@@ -31,6 +32,10 @@ def run(hook_mode: str):
     with torch_memory_saver.region(tag="outer", enable_cpu_backup=True):
         _assert_allocator_settings(expandable=False)
         t_outer = torch.full((64 * 1024 * 1024,), 42.0, dtype=torch.float32, device="cuda")
+        with pytest.raises(RuntimeError, match="boom"), torch_memory_saver.region(tag="inner"):
+            _assert_allocator_settings(expandable=False)
+            raise RuntimeError("boom")
+        _assert_allocator_settings(expandable=False)
     _assert_allocator_settings(expandable=True)
 
     ext_after = torch.full((32 * 1024 * 1024,), 99.0, dtype=torch.float32, device="cuda")
