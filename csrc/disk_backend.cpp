@@ -54,7 +54,8 @@ void stream_chunked(int fd, void* gpu_ptr, size_t size, void* staging, size_t ch
     size_t offset = 0;
     while (offset < size) {
         size_t n = std::min(chunk, size - offset);
-        // O_DIRECT transfers whole aligned blocks; the padding past n is never copied back.
+        // alignment is max(pagesize, 4096) for O_DIRECT (whole aligned blocks; tail padding
+        // past n is never copied back) and 1 for buffered I/O (io_bytes == n, no padding).
         size_t io_bytes = (n + alignment - 1) / alignment * alignment;
         if (to_disk) {
             CUDA_ERROR_CHECK(cudaMemcpy(staging, (uint8_t*) gpu_ptr + offset, n, cudaMemcpyDeviceToHost));
@@ -104,6 +105,7 @@ void DiskBackend::ensure_staging_buf_() {
     CUDA_ERROR_CHECK(cudaHostRegister(buf, chunk_bytes_, cudaHostRegisterPortable));
     staging_buf_ = buf;
 #else
+    // Buffered I/O keeps io_alignment_ == 1 (exact byte transfers, no tail padding).
     CUDA_ERROR_CHECK(cudaMallocHost(&staging_buf_, chunk_bytes_));
     SIMPLE_CHECK(staging_buf_ != nullptr, "failed to allocate pinned disk staging buffer");
 #endif
@@ -126,13 +128,28 @@ int DiskBackend::create_slot_file_(size_t size) {
     std::error_code ec;
     std::filesystem::create_directories(dir_, ec);
 
-    // mkostemp: atomic unique O_RDWR|O_CREAT|O_EXCL create, mode 0600. Unlinked at once so the file
-    // lives only while open fds remain (avoid fork() without exec() while paused).
+    // mkostemp: atomic unique O_RDWR|O_CREAT|O_EXCL create (mode 0600); writes generated path into buf.
     std::string tmpl = dir_ + "/tms_XXXXXX";
     std::vector<char> buf(tmpl.begin(), tmpl.end());
     buf.push_back('\0');
     int fd = mkostemp(buf.data(), TMS_DIRECT_DISK_IO ? (O_CLOEXEC | O_DIRECT) : O_CLOEXEC);
-    SIMPLE_CHECK(fd >= 0, "failed to create disk backup file under " << dir_ << ": " << strerror(errno));
+    if (fd < 0) {
+        int err = errno;
+#if TMS_DIRECT_DISK_IO
+        if (err == EINVAL || err == EOPNOTSUPP) {
+            SIMPLE_CHECK(
+                false,
+                "failed to open O_DIRECT disk backup file under " << dir_ << ": " << strerror(err)
+                    << ". Point TMS_DISK_BACKUP_DIR or set_disk_backup_dir() to an O_DIRECT-capable filesystem, "
+                    << "or disable disk backup (use enable_cpu_backup=True) because buffered disk I/O spills into host page cache."
+            );
+        }
+#endif
+        SIMPLE_CHECK(false, "failed to create disk backup file under " << dir_ << ": " << strerror(err));
+    }
+    // POSIX unlinked-open-file idiom: unlink removes only the directory entry; fd stays valid
+    // for I/O until close() or process exit (avoid fork() without exec() while paused), and
+    // failing before writing prevents leaking a pathless file on disk.
     SIMPLE_CHECK(unlink(buf.data()) == 0, "failed to unlink disk backup file: " << strerror(errno));
 
     int fret = posix_fallocate(fd, 0, (off_t) size);

@@ -107,7 +107,7 @@ def _run(device: str, disk_dir: str, hook_mode: str):
 
     if hook_mode == "preload" and _IS_LINUX_CUDA:
         # PyTorch's caching allocator rounds segments to >=2 MiB; call cudaMalloc directly
-        # to cover O_DIRECT tail padding for a sub-page-aligned raw_size.
+        # with >1 MiB + sub-page tail to cover both multi-chunk offset and O_DIRECT tail padding.
         api = ctypes.CDLL(None)
         cuda_malloc = api.cudaMalloc
         cuda_malloc.argtypes = [ctypes.POINTER(ctypes.c_void_p), ctypes.c_size_t]
@@ -119,11 +119,11 @@ def _run(device: str, disk_dir: str, hook_mode: str):
         cuda_free.argtypes = [ctypes.c_void_p]
         cuda_free.restype = ctypes.c_int
 
-        raw_size = 6912
+        raw_size = 1024 * 1024 + 6912
         alignment = max(os.sysconf("SC_PAGE_SIZE"), 4096)
         aligned_size = ((raw_size + alignment - 1) // alignment) * alignment
         ptr = ctypes.c_void_p()
-        src = (ctypes.c_ubyte * raw_size)(*((i * 31) & 0xFF for i in range(raw_size)))
+        src = (ctypes.c_ubyte * raw_size).from_buffer_copy(os.urandom(raw_size))
         dst = (ctypes.c_ubyte * raw_size)()
         with torch_memory_saver.region(tag="unaligned", enable_disk_backup=True):
             assert cuda_malloc(ctypes.byref(ptr), raw_size) == 0

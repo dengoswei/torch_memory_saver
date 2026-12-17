@@ -45,6 +45,7 @@ private:
     size_t chunk_bytes_;
     void* staging_buf_ = nullptr;
     bool checked_fs_ = false;
+    // 1 for buffered I/O (no padding); set to max(pagesize, 4096) for O_DIRECT in ensure_staging_buf_().
     size_t io_alignment_ = 1;
 };
 
