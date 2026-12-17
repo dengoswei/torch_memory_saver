@@ -569,35 +569,35 @@ class _ExpandableSegmentsSuppressor:
 _suspend_cuda_expandable_segments = _ExpandableSegmentsSuppressor()
 
 
-class _DevicePools:
+class _MemPoolCoordinator:
+    """Defer temporary MemPool destruction while another scope is active on the same device."""
+
     def __init__(self):
-        self.active_scopes = 0
-        self.pending_release = []
+        self._lock = threading.Lock()
+        self._active_scopes = defaultdict(int)
+        self._pending_release = defaultdict(list)
+
+    @contextmanager
+    def __call__(self, device_module, device: int, pool, temporary: bool):
+        # Destroying a temporary pool can trigger a PyTorch assertion while another
+        # thread is using a pool on the same device. Count scopes before activation.
+        with self._lock:
+            self._active_scopes[device] += 1
+        try:
+            with device_module.use_mem_pool(pool):
+                yield
+        finally:
+            with self._lock:
+                self._active_scopes[device] -= 1
+                if not self._active_scopes[device]:
+                    self._pending_release[device].clear()
+                elif temporary:
+                    self._pending_release[device].append(pool)
+                # Drop our reference before another thread can enter.
+                del pool
 
 
-_pool_lock = threading.Lock()
-_pools_by_device = defaultdict(_DevicePools)
-
-
-@contextmanager
-def _use_mem_pool(device_module, device: int, pool, temporary: bool):
-    # Destroying a temporary pool can trigger a PyTorch assertion while another
-    # thread is using a pool on the same device. Count scopes before activation.
-    with _pool_lock:
-        pools = _pools_by_device[device]
-        pools.active_scopes += 1
-    try:
-        with device_module.use_mem_pool(pool):
-            yield
-    finally:
-        with _pool_lock:
-            pools.active_scopes -= 1
-            if not pools.active_scopes:
-                pools.pending_release.clear()
-            elif temporary:
-                pools.pending_release.append(pool)
-            # Drop our reference before another thread can enter.
-            del pool
+_use_mem_pool = _MemPoolCoordinator()
 
 
 class _FirstPauseRegions:
