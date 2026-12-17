@@ -74,13 +74,25 @@ _EXPECTED_SINGLE_GPU_SKIPS = (
         _ROCM_SKIP_REASON,
     ),
 )
+_FIRST_PAUSE_PT28_SKIP_REASON = (
+    "backup_policy='first_pause' requires PyTorch >= 2.8.0 on CUDA or ROCm >= 7.0"
+)
+_EXPECTED_PT26_FIRST_PAUSE_SKIPS = tuple(
+    (f"test/test_examples.py::{test_name}[{hook_mode}]", _FIRST_PAUSE_PT28_SKIP_REASON)
+    for test_name in (
+        "test_disk_backup_multi_instance_and_first_pause",
+        "test_cpu_backup_first_pause",
+    )
+    for hook_mode in ("preload", "torch")
+)
 _EXPECTED_LUPINE_SKIPS = (
     (
         "test/test_examples.py::test_cpu_backup_preload_backend_from_env",
         _LUPINE_SKIP_REASON,
     ),
     *(
-        (f"test/test_examples.py::test_disk_backup[{hook_mode}]", _LUPINE_SKIP_REASON)
+        (f"test/test_examples.py::{test_name}[{hook_mode}]", _LUPINE_SKIP_REASON)
+        for test_name in ("test_disk_backup", "test_disk_backup_multi_instance_and_first_pause")
         for hook_mode in ("preload", "torch")
     ),
 )
@@ -195,7 +207,7 @@ _GPU_VALIDATION_CASES: tuple[GpuValidationCase, ...] = (
         image="docker.io/pytorch/pytorch:2.6.0-cuda12.4-cudnn9-runtime",
         architecture="x86_64",
         cuda_major="12",
-        expected_skips=_EXPECTED_SINGLE_GPU_SKIPS,
+        expected_skips=_EXPECTED_SINGLE_GPU_SKIPS + _EXPECTED_PT26_FIRST_PAUSE_SKIPS,
     ),
     GpuValidationCase(
         name="x86_64-cuda13-gpu",

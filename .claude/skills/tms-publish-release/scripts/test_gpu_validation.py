@@ -139,7 +139,8 @@ class TestGpuValidationCommand:
                 "docker.io/pytorch/pytorch:2.6.0-cuda12.4-cudnn9-runtime",
                 "x86_64",
                 "12",
-                gpu_validation._EXPECTED_SINGLE_GPU_SKIPS,
+                gpu_validation._EXPECTED_SINGLE_GPU_SKIPS
+                + gpu_validation._EXPECTED_PT26_FIRST_PAUSE_SKIPS,
                 None,
                 (),
             ),
@@ -217,7 +218,7 @@ class TestGpuValidationCommand:
         assert gpu_validation._ARM_VALIDATION_SCRIPT.startswith("set -euxo pipefail\n")
 
     def test_lupine_runtime_tests_declare_exact_skip_markers(self) -> None:
-        """Only the two host-memory tests opt out under Lupine."""
+        """Only the specified host-memory and disk tests opt out under Lupine."""
 
         test_path = Path(__file__).parents[4] / "test" / "test_examples.py"
         source = test_path.read_text(encoding="utf-8")
@@ -236,6 +237,7 @@ class TestGpuValidationCommand:
         assert marked_tests == {
             "test_cpu_backup_preload_backend_from_env",
             "test_disk_backup",
+            "test_disk_backup_multi_instance_and_first_pause",
         }
 
     def test_skip_gate_accepts_only_the_exact_node_and_reason_map(self) -> None:
