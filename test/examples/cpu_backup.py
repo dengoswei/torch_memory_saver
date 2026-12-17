@@ -208,10 +208,17 @@ def run_backup_policy_first_pause(hook_mode: str):
                     pause("ro_open")
             return torch.full((1024,), 17.0, device=device)
 
-    # The temporary pool exits while the main thread still has an active pool on this device.
+    # Prime the ordinary pool with a freed cached block, then run first_pause on another thread
+    # while the ordinary pool is still active; frozen must stay isolated and restore its snapshot.
     with ThreadPoolExecutor(max_workers=1) as executor:
         with torch_memory_saver.region(tag="other"):
+            primed = torch.full((1024,), 3.0, device=device)
+            del primed
             frozen = executor.submit(allocate_frozen).result(timeout=30)
+    torch_memory_saver.pause("ro_open")
+    assert torch.all(torch_memory_saver.get_cpu_backup(frozen) == 17).item()
+    torch_memory_saver.resume("ro_open")
+    frozen.fill_(99.0)
     torch_memory_saver.pause("ro_open")
     torch_memory_saver.resume("ro_open")
     assert torch.all(frozen == 17).item()

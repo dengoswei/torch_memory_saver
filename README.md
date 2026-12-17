@@ -136,7 +136,7 @@ with torch_memory_saver.region(tag="frozen", enable_cpu_backup=True, backup_poli
 
 The first snapshot stays live until the allocation is freed. CPU backups remain accessible through `get_cpu_backup()` after resume even when `retain_cpu_backup=False`. Disk backups keep their file descriptor open.
 
-Each `first_pause` region needs its own fresh pool. On the same thread, it cannot contain or be entered inside another `region()`, `disable()`, or `cuda_graph()`, even across saver instances.
+Each `first_pause` region needs its own fresh pool. On the same thread, it cannot contain or be entered inside another `region()` or `disable()`, even across saver instances.
 
 Group frozen weights into a few regions and close each region before calling `pause()` or pausing its tag. Other tags can still be paused. This policy requires PyTorch 2.8 or newer on CUDA or ROCm 7+.
 
