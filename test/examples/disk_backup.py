@@ -176,7 +176,8 @@ def run_multi_instance_and_first_pause(hook_mode: str):
         assert len(slots_p1) >= 3
         assert all(fd_fl & fcntl.FD_CLOEXEC for _, _, fd_fl in slots_p1.values())
         if _IS_LINUX_CUDA:
-            assert all(fl & os.O_DIRECT for _, fl, _ in slots_p1.values())
+            expect_direct = os.environ.get("TMS_DISK_BACKUP_IO", "buffered") == "direct"
+            assert all(bool(fl & os.O_DIRECT) == expect_direct for _, fl, _ in slots_p1.values())
         torch_memory_saver.resume()
         slots_after_r1 = _open_tms_slot_fds(disk_dir)
         assert len(slots_after_r1) >= 2
