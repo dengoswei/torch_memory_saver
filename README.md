@@ -112,7 +112,7 @@ resume, when the allocation is freed, or when the process exits.
 
 ### CUDA Expandable Segments
 
-With PyTorch's native CUDA allocator, `expandable_segments:True` is turned off process-wide while any `region()` or `cuda_graph()` is active and restored afterwards together with the other allocator settings in effect on entry. Avoid concurrent CUDA allocations or allocator-setting changes on other threads while entering or leaving a scope, as PyTorch's runtime settings update is not synchronized against concurrent allocations. `TMS_INIT_ENABLE=1` still rejects `expandable_segments:True`.
+`expandable_segments:True` is rejected by default. With PyTorch's native CUDA allocator, set `TMS_ALLOW_EXPANDABLE_SEGMENTS=1` to opt in to turning `expandable_segments` off process-wide while any `region()` or `cuda_graph()` is active and restoring it afterwards together with the other allocator settings in effect on entry. Avoid concurrent CUDA allocations or allocator-setting changes on other threads while entering or leaving a scope, because PyTorch's runtime settings update (`parseArgs()`) mutates non-atomic allocator state (`roundup_power2_divisions_`) read by concurrent allocations. `TMS_INIT_ENABLE=1` still rejects `expandable_segments:True` even when `TMS_ALLOW_EXPANDABLE_SEGMENTS=1` is set.
 
 ### Hook Modes
 

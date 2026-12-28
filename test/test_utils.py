@@ -119,7 +119,8 @@ def test_non_mlu_allocator_checks_preserve_existing_behavior(
     monkeypatch.setattr(entrypoint_mod, "is_mlu", lambda: False)
     monkeypatch.setattr(entrypoint_mod, "is_musa", lambda: musa)
     # No device API is needed for the existing environment-variable checks.
-    monkeypatch.setattr(entrypoint_mod, "torch", SimpleNamespace(version=SimpleNamespace(cuda=None, hip=None)))
+    monkeypatch.setattr(entrypoint_mod, "torch", SimpleNamespace())
+    monkeypatch.delenv("TMS_ALLOW_EXPANDABLE_SEGMENTS", raising=False)
     for name in (
         "PYTORCH_CUDA_ALLOC_CONF", "PYTORCH_MUSA_ALLOC_CONF", "PYTORCH_MLU_ALLOC_CONF", "PYTORCH_ALLOC_CONF"
     ):
@@ -249,10 +250,12 @@ if utils.is_musa():
 
 
 def test_cuda_expandable_segments_init_and_async_backend():
-    if entrypoint_mod._cuda_allocator_settings_setter() is None:
+    if utils.cuda_allocator_settings_setter() is None:
         pytest.skip("CUDA runtime allocator settings API unavailable")
 
     base_env = {**os.environ, "CUDA_VISIBLE_DEVICES": "", "PYTHONNOUSERSITE": "1"}
+    base_env.pop("TMS_ALLOW_EXPANDABLE_SEGMENTS", None)
+    base_env.pop("TMS_INIT_ENABLE", None)
     init_reject_script = """
 import pytest
 from torch_memory_saver import TorchMemorySaver
@@ -262,9 +265,40 @@ tms.hook_mode = "torch"
 with pytest.raises(RuntimeError, match="expandable_segments"):
     _ = tms.retain_cpu_backup
 """
+    # Default rejection without opt-in flag.
     subprocess.run(
         [sys.executable, "-c", init_reject_script],
-        env={**base_env, "PYTORCH_CUDA_ALLOC_CONF": "expandable_segments:True", "TMS_INIT_ENABLE": "1"},
+        env={**base_env, "PYTORCH_CUDA_ALLOC_CONF": "expandable_segments:True"},
+        check=True,
+        timeout=60,
+    )
+    # TMS_INIT_ENABLE=1 must still reject even when opted in.
+    subprocess.run(
+        [sys.executable, "-c", init_reject_script],
+        env={
+            **base_env,
+            "PYTORCH_CUDA_ALLOC_CONF": "expandable_segments:True",
+            "TMS_INIT_ENABLE": "1",
+            "TMS_ALLOW_EXPANDABLE_SEGMENTS": "1",
+        },
+        check=True,
+        timeout=60,
+    )
+
+    opt_in_script = """
+from torch_memory_saver import TorchMemorySaver
+
+tms = TorchMemorySaver()
+tms.hook_mode = "torch"
+_ = tms.retain_cpu_backup
+"""
+    subprocess.run(
+        [sys.executable, "-c", opt_in_script],
+        env={
+            **base_env,
+            "PYTORCH_CUDA_ALLOC_CONF": "expandable_segments:True",
+            "TMS_ALLOW_EXPANDABLE_SEGMENTS": "1",
+        },
         check=True,
         timeout=60,
     )

@@ -261,17 +261,24 @@ if _IS_CUDA:
 
     @pytest.mark.parametrize("hook_mode", _HOOK_MODES)
     def test_expandable_segments(hook_mode):
-        with change_env("PYTORCH_CUDA_ALLOC_CONF", _EXPANDABLE_ALLOC_CONF):
+        with (
+            change_env("PYTORCH_CUDA_ALLOC_CONF", _EXPANDABLE_ALLOC_CONF),
+            change_env("TMS_ALLOW_EXPANDABLE_SEGMENTS", "1"),
+        ):
             _test_core(expandable_segments.run, hook_mode=hook_mode)
 
     if TorchVersion(str(torch.__version__)) >= (2, 10, 0):
         def test_expandable_segments_pytorch_alloc_conf(monkeypatch):
             monkeypatch.delenv("PYTORCH_CUDA_ALLOC_CONF", raising=False)
             monkeypatch.setenv("PYTORCH_ALLOC_CONF", _EXPANDABLE_ALLOC_CONF)
+            monkeypatch.setenv("TMS_ALLOW_EXPANDABLE_SEGMENTS", "1")
             _test_core(expandable_segments.run, hook_mode="torch")
 
     def test_expandable_segments_cuda_graph():
-        with change_env("PYTORCH_CUDA_ALLOC_CONF", _EXPANDABLE_ALLOC_CONF):
+        with (
+            change_env("PYTORCH_CUDA_ALLOC_CONF", _EXPANDABLE_ALLOC_CONF),
+            change_env("TMS_ALLOW_EXPANDABLE_SEGMENTS", "1"),
+        ):
             _test_core(expandable_segments.run_cuda_graph, hook_mode="preload")
 
 
