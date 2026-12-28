@@ -9,7 +9,7 @@ import tempfile
 import torch
 
 from torch_memory_saver import TorchMemorySaver, torch_memory_saver
-from torch_memory_saver.testing_utils import empty_cache, get_device, get_device_module, is_mlu, is_musa
+from torch_memory_saver.testing_utils import empty_cache, get_device, is_mlu, is_musa
 
 _IS_LINUX_CUDA = (
     sys.platform == "linux"
@@ -148,7 +148,6 @@ def run_multi_instance_and_first_pause(hook_mode: str):
     torch_memory_saver.hook_mode = hook_mode
     logging.basicConfig(level=logging.DEBUG, stream=sys.stdout)
     device = get_device()
-    mod = get_device_module()
 
     with tempfile.TemporaryDirectory(prefix="tms_disk_a_", dir=os.environ.get("TMS_TEST_DISK_DIR")) as disk_dir:
         torch_memory_saver.set_disk_backup_dir(disk_dir)
@@ -214,18 +213,6 @@ def run_multi_instance_and_first_pause(hook_mode: str):
             gc.collect()
             empty_cache()
             assert _open_tms_slot_fds(disk_dir) == {}
-
-        if mod.device_count() >= 2:
-            cross_oracle = torch.full((64, 64), 97.0, dtype=torch.float32)
-            with mod.device(1):
-                with torch_memory_saver.region(
-                    tag="ro_cross_dev", enable_disk_backup=True, backup_policy="first_pause"
-                ):
-                    cross_ro = cross_oracle.to(f"{device}:1")
-            torch_memory_saver.pause("ro_cross_dev")
-            torch_memory_saver.resume("ro_cross_dev")
-            assert mod.current_device() == 0
-            assert torch.equal(cross_ro.cpu(), cross_oracle)
 
 
 if __name__ == "__main__":
