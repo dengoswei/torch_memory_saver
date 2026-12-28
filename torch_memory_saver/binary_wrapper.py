@@ -4,6 +4,9 @@ from typing import Optional
 
 logger = logging.getLogger(__name__)
 
+BACKUP_POLICY_TO_C = {"every_pause": 0, "first_pause": 1}
+C_TO_BACKUP_POLICY = {v: k for k, v in BACKUP_POLICY_TO_C.items()}
+
 
 class BinaryWrapper:
     def __init__(self, path_binary: str):
@@ -23,7 +26,7 @@ class BinaryWrapper:
         enable_cpu_backup: bool,
         cpu_backup_backend: Optional[str] = None,
         enable_disk_backup: bool = False,
-        first_pause_only: bool = False,
+        backup_policy: str = "every_pause",
     ):
         self.cdll.tms_set_current_tag(tag.encode("utf-8"))
         self.cdll.tms_set_interesting_region(interesting_region)
@@ -31,7 +34,7 @@ class BinaryWrapper:
         if cpu_backup_backend is not None:
             self.cdll.tms_set_cpu_backup_backend(cpu_backup_backend.encode("utf-8"))
         self.cdll.tms_set_enable_disk_backup(enable_disk_backup)
-        self.cdll.tms_set_first_pause_only(first_pause_only)
+        self.cdll.tms_set_backup_policy(BACKUP_POLICY_TO_C[backup_policy])
 
 
 def _setup_function_signatures(cdll):
@@ -47,9 +50,10 @@ def _setup_function_signatures(cdll):
     cdll.tms_set_enable_disk_backup.argtypes = [ctypes.c_bool]
     cdll.tms_get_enable_disk_backup.restype = ctypes.c_bool
     cdll.tms_set_disk_backup_dir.argtypes = [ctypes.c_char_p]
-    cdll.tms_set_first_pause_only.argtypes = [ctypes.c_bool]
-    cdll.tms_get_first_pause_only.restype = ctypes.c_bool
-    cdll.tms_supports_first_pause_only.restype = ctypes.c_bool
+    cdll.tms_set_backup_policy.argtypes = [ctypes.c_uint8]
+    cdll.tms_set_backup_policy.restype = None
+    cdll.tms_get_backup_policy.restype = ctypes.c_uint8
+    cdll.tms_supports_first_pause_backup.restype = ctypes.c_bool
     cdll.tms_pause.argtypes = [ctypes.c_char_p]
     cdll.tms_pause.restype = ctypes.c_int
     cdll.tms_resume.argtypes = [ctypes.c_char_p]

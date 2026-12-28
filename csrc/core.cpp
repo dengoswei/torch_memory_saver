@@ -32,16 +32,20 @@ cudaError_t TorchMemorySaver::malloc(
     const bool enable_cpu_backup,
     const CpuBackupKind cpu_backup_kind,
     const bool enable_disk_backup,
-    const bool first_pause_only) {
+    const BackupPolicy backup_policy) {
     // Enforce here, not only in the Python layer: an assert is stripped under
     // python -O and bypassed by direct C-API / env-var use.
-    SIMPLE_CHECK(!first_pause_only || enable_cpu_backup || enable_disk_backup,
+    SIMPLE_CHECK(
+        backup_policy == BackupPolicy::EveryPause || backup_policy == BackupPolicy::FirstPause,
+        "unknown backup_policy=" << static_cast<int>(backup_policy));
+    SIMPLE_CHECK(backup_policy != BackupPolicy::FirstPause || enable_cpu_backup || enable_disk_backup,
                  "backup_policy='first_pause' requires enable_cpu_backup or enable_disk_backup");
     SIMPLE_CHECK(!(enable_cpu_backup && enable_disk_backup),
                  "cpu_backup and disk_backup are mutually exclusive");
 #if TMS_ROCM_LEGACY_CHUNKED
     SIMPLE_CHECK(!enable_disk_backup, "disk backup is not supported on the ROCm 6.x legacy chunked path");
-    SIMPLE_CHECK(!first_pause_only, "backup_policy='first_pause' is not supported on the ROCm 6.x legacy chunked path");
+    SIMPLE_CHECK(backup_policy != BackupPolicy::FirstPause,
+                 "backup_policy='first_pause' is not supported on the ROCm 6.x legacy chunked path");
     return ROCmHIPImplementation::rocm_malloc(
         ptr,
         device,
@@ -54,12 +58,14 @@ cudaError_t TorchMemorySaver::malloc(
 
 #elif defined(USE_XPU)
     SIMPLE_CHECK(!enable_disk_backup, "disk backup is not supported on Intel XPU");
-    SIMPLE_CHECK(!first_pause_only, "backup_policy='first_pause' is not supported on Intel XPU");
+    SIMPLE_CHECK(backup_policy != BackupPolicy::FirstPause,
+                 "backup_policy='first_pause' is not supported on Intel XPU");
     return XPUImplementation::xpu_malloc(ptr, device, raw_size, tag, enable_cpu_backup, allocation_metadata_, allocator_metadata_mutex_);
 
 #else
 #if defined(USE_MUSA) || defined(USE_MLU)
-    SIMPLE_CHECK(!first_pause_only, "backup_policy='first_pause' is not supported on MUSA or MLU");
+    SIMPLE_CHECK(backup_policy != BackupPolicy::FirstPause,
+                 "backup_policy='first_pause' is not supported on MUSA or MLU");
 #endif
     const size_t allocation_size = CUDAUtils::cu_mem_get_allocation_size(raw_size, device);
     const uint64_t memory_margin_bytes = memory_margin_bytes_.load();
@@ -95,7 +101,7 @@ cudaError_t TorchMemorySaver::malloc(
             AllocationMetadata{
                 raw_size, device, tag, AllocationState::ACTIVE,
                 enable_cpu_backup, CpuBackupSlot{cpu_backup_kind, nullptr, 0},
-                enable_disk_backup, DiskBackupSlot{}, allocation_size, allocHandle, first_pause_only}
+                enable_disk_backup, DiskBackupSlot{}, allocation_size, allocHandle, backup_policy}
         );
     }
 
@@ -219,12 +225,12 @@ cudaError_t TorchMemorySaver::pause(const std::string& tag) {
         }
 
         if (metadata.enable_cpu_backup) {
-            // first_pause keeps its first backup; later pauses only unmap.
-            if (!metadata.first_pause_only || metadata.cpu_backup.data == nullptr) {
+            // FirstPause keeps its first backup; later pauses only unmap.
+            if (metadata.backup_policy == BackupPolicy::EveryPause || metadata.cpu_backup.data == nullptr) {
                 cpu_backuper::offload(ptr, metadata.raw_size, metadata.cpu_backup);
             }
         } else if (metadata.enable_disk_backup) {
-            if (!metadata.first_pause_only || metadata.disk.fd < 0) {
+            if (metadata.backup_policy == BackupPolicy::EveryPause || metadata.disk.fd < 0) {
                 disk_backend_.offload(ptr, metadata.raw_size, metadata.disk);
             }
         }
@@ -297,12 +303,12 @@ cudaError_t TorchMemorySaver::resume(const std::string& tag) {
         if (metadata.enable_cpu_backup) {
             cpu_backuper::onload(
                 ptr, metadata.raw_size, metadata.device, metadata.cpu_backup);
-            if (!retain_cpu_backup && !metadata.first_pause_only) {
+            if (!retain_cpu_backup && metadata.backup_policy != BackupPolicy::FirstPause) {
                 cpu_backuper::release(metadata.cpu_backup);
             }
         } else if (metadata.enable_disk_backup) {
             disk_backend_.onload(ptr, metadata.raw_size, metadata.disk);
-            if (!metadata.first_pause_only) {
+            if (metadata.backup_policy != BackupPolicy::FirstPause) {
                 disk_backend_.release(metadata.disk);
             }
         }

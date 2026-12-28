@@ -3,7 +3,6 @@ import gc
 import logging
 import os
 import sys
-from concurrent.futures import ThreadPoolExecutor
 from ctypes.util import find_library
 
 import pytest
@@ -196,25 +195,27 @@ def run_backup_policy_first_pause(hook_mode: str):
         ):
             pass
 
-    def allocate_frozen():
-        with tms2.region(tag="ro_open", enable_cpu_backup=True, backup_policy="first_pause"):
-            for nested in (torch_memory_saver.region, torch_memory_saver.disable):
-                with pytest.raises(RuntimeError, match="first_pause"), nested():
-                    pass
-            for pause in (tms2.pause, torch_memory_saver.pause):
-                with pytest.raises(RuntimeError, match="first_pause"):
-                    pause()
-                with pytest.raises(RuntimeError, match="first_pause"):
-                    pause("ro_open")
-            return torch.full((1024,), 17.0, device=device)
+    # Prime the ordinary pool with a freed cached block before entering first_pause;
+    # frozen must isolate itself from the cached block, block pausing while open,
+    # permit pausing unrelated tags, and restore its initial snapshot on later pauses.
+    with torch_memory_saver.region(tag="other", enable_cpu_backup=True):
+        primed = torch.full((1024,), 3.0, device=device)
+        del primed
+        other = torch.full((1024,), 5.0, device=device)
 
-    # Prime the ordinary pool with a freed cached block, then run first_pause on another thread
-    # while the ordinary pool is still active; frozen must stay isolated and restore its snapshot.
-    with ThreadPoolExecutor(max_workers=1) as executor:
-        with torch_memory_saver.region(tag="other"):
-            primed = torch.full((1024,), 3.0, device=device)
-            del primed
-            frozen = executor.submit(allocate_frozen).result(timeout=30)
+    with tms2.region(tag="ro_open", enable_cpu_backup=True, backup_policy="first_pause"):
+        for nested in (torch_memory_saver.region, torch_memory_saver.disable):
+            with pytest.raises(RuntimeError, match="first_pause"), nested():
+                pass
+        for pause in (tms2.pause, torch_memory_saver.pause):
+            with pytest.raises(RuntimeError, match="first_pause"):
+                pause()
+            with pytest.raises(RuntimeError, match="first_pause"):
+                pause("ro_open")
+        torch_memory_saver.pause("other")
+        torch_memory_saver.resume("other")
+        frozen = torch.full((1024,), 17.0, device=device)
+
     torch_memory_saver.pause("ro_open")
     assert torch.all(torch_memory_saver.get_cpu_backup(frozen) == 17).item()
     torch_memory_saver.resume("ro_open")
@@ -222,7 +223,8 @@ def run_backup_policy_first_pause(hook_mode: str):
     torch_memory_saver.pause("ro_open")
     torch_memory_saver.resume("ro_open")
     assert torch.all(frozen == 17).item()
-    del frozen
+    assert torch.all(other == 5).item()
+    del frozen, other
     empty_cache()
 
     backends = ["pinned"] if torch.version.hip else ["pinned", "mmap"]

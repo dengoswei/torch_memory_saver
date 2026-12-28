@@ -22,6 +22,11 @@ enum class AllocationState {
     PAUSED
 };
 
+enum class BackupPolicy : uint8_t {
+    EveryPause = 0,
+    FirstPause = 1,
+};
+
 #if defined(USE_XPU)
 #include "hardware_xpu_support.h"
 #endif
@@ -49,7 +54,7 @@ struct AllocationMetadata {
     size_t allocation_size;
     CUmemGenericAllocationHandle allocHandle;
 #endif
-    bool first_pause_only = false;
+    BackupPolicy backup_policy = BackupPolicy::EveryPause;
 };
 
 class TMS_HIDDEN TorchMemorySaver {
@@ -64,7 +69,7 @@ public:
         bool enable_cpu_backup,
         CpuBackupKind cpu_backup_kind,
         bool enable_disk_backup,
-        bool first_pause_only);
+        BackupPolicy backup_policy);
     cudaError_t free(void *ptr);
 
     cudaError_t pause(const std::string& tag);
