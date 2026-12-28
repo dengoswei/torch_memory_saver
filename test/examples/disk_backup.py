@@ -68,7 +68,8 @@ def _run(device: str, disk_dir: str, hook_mode: str):
         assert len(slots) >= 2
         assert all(fd_fl & fcntl.FD_CLOEXEC for _, _, fd_fl in slots.values())
         if _IS_LINUX_CUDA:
-            assert all(fl & os.O_DIRECT for _, fl, _ in slots.values())
+            expect_direct = os.environ.get("TMS_DISK_BACKUP_IO", "buffered") == "direct"
+            assert all(bool(fl & os.O_DIRECT) == expect_direct for _, fl, _ in slots.values())
         total_padded = sum(st_size for st_size, _, _ in slots.values())
         assert total_padded >= big.numel() * 4 + small.numel()
         slot_padded_sizes.add(total_padded)
@@ -121,7 +122,8 @@ def _run(device: str, disk_dir: str, hook_mode: str):
 
         raw_size = 1024 * 1024 + 6912
         alignment = max(os.sysconf("SC_PAGE_SIZE"), 4096)
-        aligned_size = ((raw_size + alignment - 1) // alignment) * alignment
+        expect_direct = os.environ.get("TMS_DISK_BACKUP_IO", "buffered") == "direct"
+        expected_size = ((raw_size + alignment - 1) // alignment) * alignment if expect_direct else raw_size
         ptr = ctypes.c_void_p()
         src = (ctypes.c_ubyte * raw_size).from_buffer_copy(os.urandom(raw_size))
         dst = (ctypes.c_ubyte * raw_size)()
@@ -131,7 +133,7 @@ def _run(device: str, disk_dir: str, hook_mode: str):
             assert cuda_memcpy(ptr, ctypes.cast(src, ctypes.c_void_p), raw_size, 1) == 0
             torch_memory_saver.pause("unaligned")
             slots = _open_tms_slot_fds(disk_dir)
-            assert [st_size for st_size, _, _ in slots.values()] == [aligned_size]
+            assert [st_size for st_size, _, _ in slots.values()] == [expected_size]
             torch_memory_saver.resume("unaligned")
             assert cuda_memcpy(ctypes.cast(dst, ctypes.c_void_p), ptr, raw_size, 2) == 0
             assert bytes(dst) == bytes(src)

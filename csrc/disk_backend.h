@@ -3,11 +3,12 @@
 #include <cstdint>
 #include <string>
 
-// Linux CUDA spills through O_DIRECT (no page cache); ROCm, MUSA and MLU keep buffered pread/pwrite.
-#if defined(USE_CUDA)
-#define TMS_DIRECT_DISK_IO 1
+// Linux CUDA supports O_DIRECT when opted in via TMS_DISK_BACKUP_IO=direct;
+// buffered I/O remains the default across CUDA, ROCm, MUSA, and MLU.
+#if defined(USE_CUDA) && defined(__linux__)
+#define TMS_SUPPORTS_DIRECT_DISK_IO 1
 #else
-#define TMS_DIRECT_DISK_IO 0
+#define TMS_SUPPORTS_DIRECT_DISK_IO 0
 #endif
 
 #ifndef TMS_HIDDEN
@@ -18,8 +19,16 @@
 #endif
 #endif
 
-// An anonymous (unlinked) file; released when the fd is closed or the process exits
-// (avoid fork() without exec() while paused, or child processes retain the open fd).
+enum class DiskIoMode : uint8_t {
+    Buffered = 0,
+    Direct = 1,
+};
+
+constexpr DiskIoMode kDefaultDiskIoMode = DiskIoMode::Buffered;
+
+// Both Buffered and Direct modes share this anonymous (unlinked) open-fd lifecycle;
+// released when the fd is closed or the process exits (avoid fork() without exec()
+// while paused, or child processes retain the open fd).
 struct DiskBackupSlot {
     int fd = -1;
 };
@@ -28,7 +37,7 @@ struct DiskBackupSlot {
 // shared pinned staging buffer. Use a real disk mount to bound host memory.
 class TMS_HIDDEN DiskBackend {
 public:
-    DiskBackend(std::string dir, size_t chunk_bytes);
+    DiskBackend(std::string dir, size_t chunk_bytes, DiskIoMode io_mode = kDefaultDiskIoMode);
 
     void set_dir(const std::string& dir) { dir_ = dir; checked_fs_ = false; }
 
@@ -43,6 +52,7 @@ private:
 
     std::string dir_;
     size_t chunk_bytes_;
+    DiskIoMode io_mode_;
     void* staging_buf_ = nullptr;
     bool checked_fs_ = false;
     // 1 for buffered I/O (no padding); set to max(pagesize, 4096) for O_DIRECT in ensure_staging_buf_().
@@ -51,3 +61,4 @@ private:
 
 TMS_HIDDEN std::string compute_disk_backup_dir_from_env();
 TMS_HIDDEN size_t compute_disk_chunk_bytes_from_env();
+TMS_HIDDEN DiskIoMode compute_disk_io_mode_from_env();

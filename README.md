@@ -121,9 +121,9 @@ with torch_memory_saver.region(tag="spill", enable_disk_backup=True):
     tensor1 = torch.empty((1024, 1024), device="cuda")
 ```
 
-Linux CUDA requires a filesystem that supports `O_DIRECT` and fails fast rather than falling back to buffered I/O. Without `O_DIRECT`, buffered disk writes go through the kernel page cache, giving neither better performance nor reliable host-memory savings over `enable_cpu_backup=True`. If spill fails on the default `/tmp` or another unsupported mount, point `TMS_DISK_BACKUP_DIR` or `set_disk_backup_dir()` at a local `O_DIRECT`-capable disk; if none is available, disable disk backup and use `enable_cpu_backup=True` instead. ROCm 7.0+, MUSA and MLU use buffered I/O. XPU and ROCm < 7.0 do not support disk backup.
+`enable_disk_backup=True` defaults to buffered I/O (`TMS_DISK_BACKUP_IO=buffered`, with `fsync` and `POSIX_FADV_DONTNEED`) across CUDA, ROCm 7.0+, MUSA and MLU, keeping compatibility with `tmpfs` and mounts without `O_DIRECT`. On Linux CUDA, set `TMS_DISK_BACKUP_IO=direct` to opt in to `O_DIRECT` and bypass the kernel page cache; `direct` mode fails fast on unsupported filesystems (`EINVAL`/`EOPNOTSUPP`) rather than falling back to buffered I/O. XPU and ROCm < 7.0 do not support disk backup.
 
-Choose a real disk to limit RAM usage. Files on `tmpfs` still consume RAM. On every supported backend, each paused allocation holds one file descriptor until resume or free (avoid `fork()` without `exec()` while paused, or child processes will keep unlinked backup files alive).
+Choose a real disk to limit RAM usage (files on `tmpfs` still consume RAM). Both `buffered` and `direct` modes hold one unlinked `FD_CLOEXEC` file descriptor per paused allocation until resume or free (avoid `fork()` without `exec()` while paused, or child processes will keep unlinked backup files alive).
 
 ### CUDA Expandable Segments
 
