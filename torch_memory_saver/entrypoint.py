@@ -529,7 +529,7 @@ class _TorchMemorySaverImpl:
 
 
 class _FirstPauseRegions:
-    """Process-wide registry of open first_pause regions; pause() must not overlap them."""
+    """Process-wide registry of open first_pause regions; matching-tag and wildcard pause() must not overlap them."""
 
     def __init__(self):
         self.lock = threading.Lock()
@@ -553,6 +553,8 @@ class _FirstPauseRegions:
 
 
 _first_pause_regions = _FirstPauseRegions()
+
+
 def _sanity_checks(init_enabled: bool = False):
     if is_mlu():
         expandable_segments = torch.mlu.memory._snapshot()["allocator_settings"]["expandable_segments"]
