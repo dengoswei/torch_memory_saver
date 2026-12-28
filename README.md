@@ -127,6 +127,8 @@ The mode can be chosen by:
 torch_memory_saver.hook_mode = "torch"
 ```
 
+Instances with the same `hook_mode` share native state. Use distinct tags to pause independent components separately.
+
 ### Example of RL with CUDA Graph
 
 Please refer to `rl_example.py` for details.
