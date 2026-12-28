@@ -139,7 +139,8 @@ class TestGpuValidationCommand:
                 "docker.io/pytorch/pytorch:2.6.0-cuda12.4-cudnn9-runtime",
                 "x86_64",
                 "12",
-                gpu_validation._EXPECTED_SINGLE_GPU_SKIPS,
+                gpu_validation._EXPECTED_SINGLE_GPU_SKIPS
+                + gpu_validation._EXPECTED_PT26_FIRST_PAUSE_SKIPS,
                 None,
                 (),
             ),
@@ -237,6 +238,7 @@ class TestGpuValidationCommand:
             "test_cpu_backup_preload_backend_from_env",
             "test_disk_backup",
             "test_disk_backup_direct",
+            "test_disk_backup_multi_instance_and_first_pause",
         }
 
     def test_skip_gate_accepts_only_the_exact_node_and_reason_map(self) -> None:

@@ -253,6 +253,7 @@ Lupine signal: TMS_TEST_LUPINE=1 in ARM64 validation containers only
 Lupine skip 1: test_cpu_backup_preload_backend_from_env
 Lupine skip 2: test_disk_backup, including both hook-mode parameters
 Lupine skip 3: test_disk_backup_direct, including both hook-mode parameters
+Lupine skip 4: test_disk_backup_multi_instance_and_first_pause, including both hook-mode parameters
 CUDA major: matches the matrix cell
 CUDA availability: torch.cuda.is_available() is true
 GPU identity: NVIDIA GeForce RTX 4090 D
@@ -262,7 +263,7 @@ Binary architecture: every loaded ELF machine matches the matrix cell
 Inventory gate: every repository test_*.py classified as runtime or build tooling
 Build-tool UT: build phase only
 Success: zero failures in all four cells
-Allowed skips: documented Lupine host-memory cases, single-GPU multi-device cases, XPU-only cases
+Allowed skips: documented Lupine host-memory cases, PyTorch < 2.8 first_pause cases, single-GPU multi-device cases, XPU-only cases
 Skip gate: exact node ID and normalized reason map passed through TMS_EXPECTED_PYTEST_SKIPS
 Skip result: SKIP_GATE_ACTUAL and SKIP_GATE_RESULT recorded in the cell log
 CLI deselection: forbidden

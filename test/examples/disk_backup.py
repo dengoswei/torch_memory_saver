@@ -1,5 +1,6 @@
 import ctypes
 import fcntl
+import gc
 import logging
 import os
 import sys
@@ -7,7 +8,7 @@ import tempfile
 
 import torch
 
-from torch_memory_saver import torch_memory_saver
+from torch_memory_saver import TorchMemorySaver, torch_memory_saver
 from torch_memory_saver.testing_utils import empty_cache, get_device, is_mlu, is_musa
 
 _IS_LINUX_CUDA = (
@@ -140,6 +141,79 @@ def _run(device: str, disk_dir: str, hook_mode: str):
             assert _open_tms_slot_fds(disk_dir) == {}
         finally:
             assert cuda_free(ptr) == 0
+
+
+def run_multi_instance_and_first_pause(hook_mode: str):
+    os.environ["TMS_DISK_BACKUP_CHUNK_MB"] = "1"
+    torch_memory_saver.hook_mode = hook_mode
+    logging.basicConfig(level=logging.DEBUG, stream=sys.stdout)
+    device = get_device()
+
+    with tempfile.TemporaryDirectory(prefix="tms_disk_a_", dir=os.environ.get("TMS_TEST_DISK_DIR")) as disk_dir:
+        torch_memory_saver.set_disk_backup_dir(disk_dir)
+        tms2 = TorchMemorySaver()
+        tms2.hook_mode = hook_mode
+
+        ro_new_oracle = torch.randn((512, 1024), dtype=torch.float32)
+        ro_second_oracle = torch.randn((256, 1024), dtype=torch.float32)
+        rw_initial = torch.full((256, 1024), 3.0, dtype=torch.float32)
+        rw_updated = torch.full((256, 1024), 7.0, dtype=torch.float32)
+
+        with torch_memory_saver.region(
+            tag="ro_new", enable_disk_backup=True, backup_policy="first_pause"
+        ):
+            ro_new = ro_new_oracle.to(device)
+        with tms2.region(
+            tag="ro_second", enable_disk_backup=True, backup_policy="first_pause"
+        ):
+            ro_second = ro_second_oracle.to(device)
+        with tms2.region(tag="rw", enable_disk_backup=True):
+            rw = rw_initial.to(device)
+
+        torch_memory_saver.pause()
+        slots_p1 = _open_tms_slot_fds(disk_dir)
+        assert os.listdir(disk_dir) == []
+        assert len(slots_p1) >= 3
+        assert all(fd_fl & fcntl.FD_CLOEXEC for _, _, fd_fl in slots_p1.values())
+        if _IS_LINUX_CUDA:
+            expect_direct = os.environ.get("TMS_DISK_BACKUP_IO", "buffered") == "direct"
+            assert all(bool(fl & os.O_DIRECT) == expect_direct for _, fl, _ in slots_p1.values())
+        torch_memory_saver.resume()
+        slots_after_r1 = _open_tms_slot_fds(disk_dir)
+        assert len(slots_after_r1) >= 2
+        assert torch.equal(ro_new.cpu(), ro_new_oracle)
+        assert torch.equal(ro_second.cpu(), ro_second_oracle)
+        assert torch.equal(rw.cpu(), rw_initial)
+
+        ro_new.fill_(999.0)
+        ro_second.fill_(888.0)
+        rw.copy_(rw_updated.to(device))
+        torch_memory_saver.pause()
+        slots_p2 = _open_tms_slot_fds(disk_dir)
+        for fd, meta in slots_after_r1.items():
+            assert slots_p2.get(fd) == meta
+        assert slots_p2.keys() - slots_after_r1.keys(), "mutable backup needs a new file"
+        torch_memory_saver.resume()
+        assert torch.equal(ro_new.cpu(), ro_new_oracle)
+        assert torch.equal(ro_second.cpu(), ro_second_oracle)
+        assert torch.equal(rw.cpu(), rw_updated)
+        del ro_new, ro_second, rw
+        gc.collect()
+        empty_cache()
+        assert _open_tms_slot_fds(disk_dir) == {}
+
+        for cycle in range(2):
+            oracle = torch.full((256, 1024), float(11 + cycle), dtype=torch.float32)
+            with tms2.region(tag="ro_reuse", enable_disk_backup=True, backup_policy="first_pause"):
+                t = oracle.to(device)
+            torch_memory_saver.pause("ro_reuse")
+            torch_memory_saver.resume("ro_reuse")
+            assert len(_open_tms_slot_fds(disk_dir)) >= 1
+            assert torch.equal(t.cpu(), oracle)
+            del t
+            gc.collect()
+            empty_cache()
+            assert _open_tms_slot_fds(disk_dir) == {}
 
 
 if __name__ == "__main__":

@@ -55,12 +55,21 @@ public:
         enable_disk_backup_ = value;
     }
 
+    BackupPolicy backup_policy() const {
+        return backup_policy_;
+    }
+
+    void set_backup_policy(BackupPolicy value) {
+        backup_policy_ = value;
+    }
+
 private:
     std::optional<bool> is_interesting_region_;
     std::optional<bool> enable_cpu_backup_;
     CpuBackupKind cpu_backup_kind_ = cpu_backup_kind_from_str(
         std::getenv("TMS_INIT_CPU_BACKUP_BACKEND"));
     std::optional<bool> enable_disk_backup_;
+    BackupPolicy backup_policy_ = BackupPolicy::EveryPause;
 };
 static thread_local ThreadLocalConfig thread_local_config;
 
@@ -77,7 +86,7 @@ cudaError_t cudaMalloc(void **ptr, size_t size) {
         return TorchMemorySaver::instance().malloc(
             ptr, CUDAUtils::cu_ctx_get_device(), size, thread_local_config.current_tag_,
             thread_local_config.enable_cpu_backup(), thread_local_config.cpu_backup_kind(),
-            thread_local_config.enable_disk_backup());
+            thread_local_config.enable_disk_backup(), thread_local_config.backup_policy());
     } else {
         return APIForwarder::call_real_cuda_malloc(ptr, size);
     }
@@ -101,7 +110,7 @@ void *tms_torch_malloc(ssize_t size, int device, cudaStream_t stream) {
     CUDA_ERROR_CHECK(TorchMemorySaver::instance().malloc(
         &ptr, CUDAUtils::cu_device_get(device), size, thread_local_config.current_tag_,
         thread_local_config.enable_cpu_backup(), thread_local_config.cpu_backup_kind(),
-        thread_local_config.enable_disk_backup()));
+        thread_local_config.enable_disk_backup(), thread_local_config.backup_policy()));
     return ptr;
 }
 
@@ -158,6 +167,26 @@ bool tms_get_enable_disk_backup() {
 
 void tms_set_enable_disk_backup(bool enable_disk_backup) {
     thread_local_config.set_enable_disk_backup(enable_disk_backup);
+}
+
+uint8_t tms_get_backup_policy() {
+    return static_cast<uint8_t>(thread_local_config.backup_policy());
+}
+
+void tms_set_backup_policy(uint8_t policy) {
+    SIMPLE_CHECK(
+        policy == static_cast<uint8_t>(BackupPolicy::EveryPause)
+            || policy == static_cast<uint8_t>(BackupPolicy::FirstPause),
+        "unknown backup_policy=" << static_cast<int>(policy));
+    thread_local_config.set_backup_policy(static_cast<BackupPolicy>(policy));
+}
+
+bool tms_supports_first_pause_backup() {
+#if TMS_ROCM_LEGACY_CHUNKED || defined(USE_XPU) || defined(USE_MUSA) || defined(USE_MLU)
+    return false;
+#else
+    return true;
+#endif
 }
 
 void tms_set_disk_backup_dir(const char* dir) {
