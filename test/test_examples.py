@@ -117,10 +117,23 @@ def test_cpu_backup_preload_backend_from_env():
         _test_core(cpu_backup.run_preload_backend_from_env, hook_mode="preload")
 
 
+@_skip_on_xpu
 @_skip_on_lupine
+@pytest.mark.skipif(
+    bool(torch.version.hip) and int(torch.version.hip.split(".")[0]) < 7,
+    reason="Disk backup requires ROCm >= 7.0",
+)
 @pytest.mark.parametrize("hook_mode", _HOOK_MODES)
 def test_disk_backup(hook_mode):
     _test_core(disk_backup.run, hook_mode=hook_mode)
+
+
+if _IS_CUDA:
+    @_skip_on_lupine
+    @pytest.mark.parametrize("hook_mode", _HOOK_MODES)
+    def test_disk_backup_direct(hook_mode):
+        with change_env("TMS_DISK_BACKUP_IO", "direct"):
+            _test_core(disk_backup.run, hook_mode=hook_mode)
 
 
 @_skip_on_xpu

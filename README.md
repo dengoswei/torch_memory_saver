@@ -110,6 +110,21 @@ The retention policy is consulted on resume. Setting it to `False` does not eage
 backups for active allocations; they are released by a later non-retaining
 resume, when the allocation is freed, or when the process exits.
 
+### Disk Backup
+
+Pass `enable_disk_backup=True` (mutually exclusive with `enable_cpu_backup=True`) to spill paused memory to disk:
+
+```python
+torch_memory_saver.set_disk_backup_dir("/mnt/nvme/tms_spill")  # or TMS_DISK_BACKUP_DIR; defaults to /tmp
+
+with torch_memory_saver.region(tag="spill", enable_disk_backup=True):
+    tensor1 = torch.empty((1024, 1024), device="cuda")
+```
+
+`enable_disk_backup=True` defaults to buffered I/O (`TMS_DISK_BACKUP_IO=buffered`, with `fsync` and `POSIX_FADV_DONTNEED`) across CUDA, ROCm 7.0+, MUSA and MLU, keeping compatibility with `tmpfs` and mounts without `O_DIRECT`. On Linux CUDA, set `TMS_DISK_BACKUP_IO=direct` to opt in to `O_DIRECT` and bypass the kernel page cache; `direct` mode fails fast on unsupported filesystems (`EINVAL`/`EOPNOTSUPP`) rather than falling back to buffered I/O. XPU and ROCm < 7.0 do not support disk backup.
+
+Choose a real disk to limit RAM usage (files on `tmpfs` still consume RAM). Both `buffered` and `direct` modes hold one unlinked `FD_CLOEXEC` file descriptor per paused allocation until resume or free (avoid `fork()` without `exec()` while paused, or child processes will keep unlinked backup files alive).
+
 ### CUDA Expandable Segments
 
 `expandable_segments:True` is rejected by default. With PyTorch's native CUDA allocator, set `TMS_ALLOW_EXPANDABLE_SEGMENTS=1` to opt in to turning `expandable_segments` off process-wide while any `region()` or `cuda_graph()` is active and restoring it afterwards together with the other allocator settings in effect on entry. Avoid concurrent CUDA allocations or allocator-setting changes on other threads while entering or leaving a scope, because PyTorch's runtime settings update (`parseArgs()`) mutates non-atomic allocator state (`roundup_power2_divisions_`) read by concurrent allocations. `TMS_INIT_ENABLE=1` still rejects `expandable_segments:True` even when `TMS_ALLOW_EXPANDABLE_SEGMENTS=1` is set.

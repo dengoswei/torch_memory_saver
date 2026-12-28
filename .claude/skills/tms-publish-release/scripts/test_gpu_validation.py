@@ -217,14 +217,14 @@ class TestGpuValidationCommand:
         assert gpu_validation._ARM_VALIDATION_SCRIPT.startswith("set -euxo pipefail\n")
 
     def test_lupine_runtime_tests_declare_exact_skip_markers(self) -> None:
-        """Only the two host-memory tests opt out under Lupine."""
+        """Only the specified host-memory and disk tests opt out under Lupine."""
 
         test_path = Path(__file__).parents[4] / "test" / "test_examples.py"
         source = test_path.read_text(encoding="utf-8")
         tree = ast.parse(source)
         marked_tests = {
             node.name
-            for node in tree.body
+            for node in ast.walk(tree)
             if isinstance(node, ast.FunctionDef)
             and any(
                 isinstance(decorator, ast.Name) and decorator.id == "_skip_on_lupine"
@@ -236,6 +236,7 @@ class TestGpuValidationCommand:
         assert marked_tests == {
             "test_cpu_backup_preload_backend_from_env",
             "test_disk_backup",
+            "test_disk_backup_direct",
         }
 
     def test_skip_gate_accepts_only_the_exact_node_and_reason_map(self) -> None:
