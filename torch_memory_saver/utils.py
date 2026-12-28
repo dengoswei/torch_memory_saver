@@ -1,6 +1,7 @@
 import ctypes
 import logging
 import os
+import threading
 from contextlib import contextmanager
 from functools import lru_cache
 from pathlib import Path
@@ -152,3 +153,75 @@ def change_env(key: str, value: str):
         else:
             os.environ[key] = old_value
         logger.debug(f"change_env restore key={key} value={old_value}")
+
+
+def get_bool_env_var(name: str) -> bool:
+    return os.environ.get(name, "").lower() in ("1", "true", "yes")
+
+
+def cuda_allocator_settings_setter(torch_module=None):
+    # Only PyTorch's native CUDA allocator can toggle expandable_segments at runtime.
+    if torch_module is None:
+        import torch as torch_module
+    version = getattr(torch_module, "version", None)
+    if not getattr(version, "cuda", None) or getattr(version, "hip", None):
+        return None
+    if torch_module.cuda.memory.get_allocator_backend() != "native":
+        return None
+    return getattr(torch_module._C, "_accelerator_setAllocatorSettings", None) or getattr(
+        torch_module.cuda.memory, "_set_allocator_settings", None
+    )
+
+
+class _ExpandableSegmentsSuppressor:
+    """Process-wide refcounted guard that turns CUDA expandable_segments off while any TMS scope is active."""
+
+    def __init__(self):
+        self._lock = threading.Lock()
+        # Allocator settings updates call PyTorch parseArgs(), which mutates the non-atomic
+        # roundup_power2_divisions_ vector read by concurrent allocations; callers opting in
+        # via TMS_ALLOW_EXPANDABLE_SEGMENTS=1 must avoid concurrent CUDA allocations across scope entry/exit.
+        self._active_scopes = 0
+        self._restore_conf = None
+
+    @contextmanager
+    def __call__(self):
+        if not get_bool_env_var("TMS_ALLOW_EXPANDABLE_SEGMENTS"):
+            yield
+            return
+        setter = cuda_allocator_settings_setter()
+        if setter is None:
+            yield
+            return
+        with self._lock:
+            if self._active_scopes == 0:
+                self._suppress(setter)
+            self._active_scopes += 1
+        try:
+            yield
+        finally:
+            with self._lock:
+                self._active_scopes -= 1
+                if self._active_scopes == 0:
+                    self._restore(setter)
+
+    def _suppress(self, setter):
+        import torch
+
+        settings = torch.cuda.memory._snapshot()["allocator_settings"]
+        if not settings["expandable_segments"]:
+            return
+        # The setter resets omitted keys (except expandable_segments), so resend the rest of the config.
+        conf = settings.get("PYTORCH_CUDA_ALLOC_CONF", "")
+        rest = [p for p in conf.split(",") if p and "expandable_segments" not in p]
+        setter(",".join(rest + ["expandable_segments:False"]))
+        self._restore_conf = ",".join(rest + ["expandable_segments:True"])
+
+    def _restore(self, setter):
+        if self._restore_conf is None:
+            return
+        setter(self._restore_conf)
+        self._restore_conf = None
+
+
+suspend_cuda_expandable_segments = _ExpandableSegmentsSuppressor()
