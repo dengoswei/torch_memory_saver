@@ -171,7 +171,7 @@ int DiskBackend::create_slot_file_(size_t size) {
     }
     // POSIX unlinked-open-file idiom: unlink removes only the directory entry; fd stays valid
     // for I/O until close() or process exit (avoid fork() without exec() while paused), and
-    // failing before writing prevents leaking a pathless file on disk.
+    // failing before writing prevents writing backup data to a named file on disk.
     SIMPLE_CHECK(unlink(buf.data()) == 0, "failed to unlink disk backup file: " << strerror(errno));
 
     int fret = posix_fallocate(fd, 0, (off_t) size);
